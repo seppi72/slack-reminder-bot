@@ -16,7 +16,7 @@ from slack_sdk.http_retry.builtin_handlers import RateLimitErrorRetryHandler
 from apscheduler.schedulers.background import BackgroundScheduler
 
 # Bumped once per release; see CHANGELOG.md for what each version changed.
-__version__ = "1.0.9"
+__version__ = "1.0.10"
 
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger("task-bot")
@@ -1676,14 +1676,31 @@ def build_weekly_report_messages(assignee_tasks, window_start, today_date):
     ]
 
 
+# when the weekly report fires — build_scheduler() uses these too, so the report
+# window and the schedule can't drift apart.
+WEEKLY_REPORT_WEEKDAY = 4  # Friday (Monday == 0)
+WEEKLY_REPORT_HOUR = 18
+
+
+def latest_report_slot(now):
+    """The most recent scheduled weekly-report time at or before `now` (a Friday at
+    6pm ET). replace()/timedelta on a zoneinfo-aware datetime is wall-clock arithmetic,
+    so this stays 6pm across a DST switch."""
+    slot = now.replace(hour=WEEKLY_REPORT_HOUR, minute=0, second=0, microsecond=0)
+    slot -= timedelta(days=(now.weekday() - WEEKLY_REPORT_WEEKDAY) % 7)
+    if slot > now:
+        slot -= timedelta(days=7)
+    return slot
+
+
 def send_weekly_reports():
     now = now_est()
-    # The window is "since the previous report" — exactly one week back, i.e. last
-    # Friday at 6pm — not "since Monday". A Monday start left anything completed between
-    # Friday 6pm and Sunday night out of every report. Subtracting a timedelta from a
-    # zoneinfo-aware datetime keeps the wall-clock time (18:00), so this stays correct
-    # across a DST switch inside the week.
-    window_start = now.replace(second=0, microsecond=0) - timedelta(days=7)
+    # The window is "since the previous report" — last Friday at 6pm — not "since
+    # Monday". A Monday start left anything completed between Friday 6pm and Sunday
+    # night out of every report. It's anchored to the scheduled slot rather than to
+    # `now`, so a run that starts late (misfire grace) doesn't shift the window and drop
+    # whatever was completed in the minutes after last week's slot.
+    window_start = latest_report_slot(now) - timedelta(days=7)
 
     tasks = get_tasks_for_weekly_report(window_start.isoformat())
     grouped = defaultdict(list)
@@ -1724,9 +1741,14 @@ def send_weekly_reports():
 
 # entry point ---------------------------------------------------------------------------
 
-def main():
-    init_db()
+# How late (in seconds) a job may still start after its scheduled time. APScheduler
+# 3.x defaults to 1 second, so a briefly busy thread pool, a VM pause or a clock
+# adjustment silently dropped the run — for the weekly report, a whole week's report.
+HOURLY_MISFIRE_GRACE_SECONDS = 5 * 60
+WEEKLY_MISFIRE_GRACE_SECONDS = 60 * 60
 
+
+def build_scheduler():
     scheduler = BackgroundScheduler(timezone=EST_TZ)
 
     # fires every hour on the hour in EST/EDT
@@ -1735,18 +1757,29 @@ def main():
         trigger="cron",
         minute=0,
         id="hourly_reminder",
+        misfire_grace_time=HOURLY_MISFIRE_GRACE_SECONDS,
+        coalesce=True,  # several missed runs collapse into one, never a burst
     )
 
     # fires Fridays at 6pm in EST/EDT
     scheduler.add_job(
         send_weekly_reports,
         trigger="cron",
-        day_of_week="fri",
-        hour=18,
+        day_of_week=WEEKLY_REPORT_WEEKDAY,  # APScheduler cron: 0 = Monday, like weekday()
+        hour=WEEKLY_REPORT_HOUR,
         minute=0,
         id="weekly_report",
+        misfire_grace_time=WEEKLY_MISFIRE_GRACE_SECONDS,
+        coalesce=True,
     )
 
+    return scheduler
+
+
+def main():
+    init_db()
+
+    scheduler = build_scheduler()
     scheduler.start()
 
     handler = SocketModeHandler(app, SLACK_APP_TOKEN)

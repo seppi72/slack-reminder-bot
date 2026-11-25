@@ -8,6 +8,19 @@ bot logs it at startup (`TaskBot vX.Y.Z starting`). Each version has a matching 
 Every version deploys the usual way (pull, then `pm2 restart taskbot`) unless its entry says
 otherwise. Versions with extra deploy steps also have an entry in `HANDOFF.md`.
 
+## 1.0.10
+
+- **R2: a late scheduled run is no longer silently dropped.** APScheduler 3.x lets a job
+  start at most 1 second late by default, so a briefly busy thread pool or a VM pause could
+  skip a whole week's report. The weekly job may now start up to 1 hour late and the hourly
+  job up to 5 minutes late. Both coalesce missed runs into one.
+- The weekly report window now starts at the scheduled slot (`latest_report_slot(now)`
+  minus 7 days) instead of at `now` minus 7 days. A late start therefore can't shift the
+  window and drop tasks completed just after last week's report.
+  `WEEKLY_REPORT_WEEKDAY` and `WEEKLY_REPORT_HOUR` drive both the cron job and the window.
+- Scheduler setup moved into `build_scheduler()` so it can be tested. Added
+  `tests/test_scheduler.py`.
+
 ## 1.0.9
 
 - **R1: Slack rate limits are retried.** By default `slack_sdk` retries only connection

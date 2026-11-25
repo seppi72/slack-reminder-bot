@@ -128,8 +128,11 @@ double-remind the tasks that already posted or block the ones after it.
 
 **Weekly report** (`send_weekly_reports`, scheduled Fridays 6pm ET): one message per registered
 person in their own channel, split into completed-this-week / backlog-overdue / still-to-do.
-"This week" means since the previous report (now minus 7 days, i.e. last Friday 6pm), not
-since Monday — a Monday start dropped weekend completions from every report.
+"This week" means since the previous report (the scheduled slot one week before the latest
+one, `latest_report_slot(now) - 7 days`, i.e. last Friday 6pm), not since Monday — a Monday
+start dropped weekend completions from every report. The window is anchored to the schedule,
+not to `now`, because the job may start up to an hour late (`WEEKLY_MISFIRE_GRACE_SECONDS`).
+`WEEKLY_REPORT_WEEKDAY`/`WEEKLY_REPORT_HOUR` drive both the cron job and the window.
 Deliberately has no `@mentions` since it's posted into the person's own private channel.
 
 **Timezone**: all scheduling and date logic is Eastern Time (`EST_TZ` / `now_est()`), including

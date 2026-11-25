@@ -213,6 +213,14 @@ class ReportWindowTests(SendWeeklyReportsTests):
         self.complete_at("weekday-task", datetime(2026, 8, 12, 9, 0, tzinfo=EST_TZ))
         self.assertIn("weekday-task", self.report_text())
 
+    def test_a_late_run_keeps_the_window_anchored_to_last_fridays_slot(self):
+        self.complete_at("just-after-last-slot", datetime(2026, 8, 7, 18, 30, tzinfo=EST_TZ))
+        late = datetime(2026, 8, 14, 18, 45, tzinfo=EST_TZ)
+        with mock.patch.object(main, "now_est", return_value=late):
+            text = self.report_text()
+        self.assertIn("just-after-last-slot", text)
+        self.assertIn("Aug 07, 6pm to Aug 14", text)
+
     def test_title_shows_the_window(self):
         text = self.report_text()
         self.assertIn("Aug 07, 6pm to Aug 14", text)
