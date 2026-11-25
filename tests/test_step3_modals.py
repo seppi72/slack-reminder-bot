@@ -256,5 +256,142 @@ class DoneIdempotencyTests(ModalTestBase):
         self.assertIn("already marked done", respond.call_args.args[0])
 
 
+class OpeningModalsTests(ModalTestBase):
+    def test_bare_addtask_opens_the_addtask_modal(self):
+        respond = mock.Mock()
+        self.handler("command", "/addtask")(
+            mock.Mock(), respond,
+            {"text": "  ", "user_id": CREATOR, "channel_id": CHANNEL, "trigger_id": "trig"},
+            self.client,
+        )
+
+        respond.assert_not_called()
+        kwargs = self.client.views_open.call_args.kwargs
+        self.assertEqual(kwargs["trigger_id"], "trig")
+        view = kwargs["view"]
+        self.assertEqual(view["callback_id"], "addtask_modal")
+        self.assertEqual(json.loads(view["private_metadata"]), {"channel_id": CHANNEL})
+        block_ids = {b["block_id"] for b in view["blocks"]}
+        self.assertEqual(
+            block_ids,
+            {"assignee_block", "description_block", "due_block", "priority_block", "remind_block"},
+        )
+        priority = next(b for b in view["blocks"] if b["block_id"] == "priority_block")
+        self.assertEqual(priority["element"]["initial_option"]["value"], main.DEFAULT_PRIORITY)
+
+    def test_edit_button_opens_the_edit_modal_for_that_task(self):
+        task_id = self.seed_task()
+        self.handler("action", "edit_task_btn")(mock.Mock(), {
+            "actions": [{"value": str(task_id)}], "user": {"id": EDITOR},
+            "channel": {"id": CHANNEL}, "trigger_id": "trig",
+        }, self.client)
+
+        view = self.client.views_open.call_args.kwargs["view"]
+        self.assertEqual(view["callback_id"], "edit_task_modal")
+        self.assertEqual(json.loads(view["private_metadata"]), {"task_id": task_id, "channel_id": CHANNEL})
+
+    def test_edit_button_for_a_missing_task_says_so_and_opens_nothing(self):
+        self.handler("action", "edit_task_btn")(mock.Mock(), {
+            "actions": [{"value": "999"}], "user": {"id": EDITOR},
+            "channel": {"id": CHANNEL}, "trigger_id": "trig",
+        }, self.client)
+
+        self.client.views_open.assert_not_called()
+        self.assertIn("No task #999", self.client.chat_postEphemeral.call_args.kwargs["text"])
+
+
+class EditModalPrefillTests(ModalTestBase):
+    def blocks(self, task_id):
+        modal = main.build_edit_modal(main.get_task(task_id), "{}")
+        return {b["block_id"]: b["element"] for b in modal["blocks"]}
+
+    def test_prefills_every_field_from_the_task(self):
+        task_id = self.seed_task(description="Call vendor", due="2026-08-20",
+                                 priority="LOW", remind_from="2026-08-18")
+        elements = self.blocks(task_id)
+
+        self.assertEqual(elements["description_block"]["initial_value"], "Call vendor")
+        self.assertEqual(elements["due_block"]["initial_date"], "2026-08-20")
+        self.assertEqual(elements["priority_block"]["initial_option"]["value"], "LOW")
+        self.assertEqual(elements["remind_block"]["initial_date"], "2026-08-18")
+
+    def test_initial_priority_option_is_one_of_the_options(self):
+        task_id = self.seed_task(priority="HIGH")
+        element = self.blocks(task_id)["priority_block"]
+        self.assertIn(element["initial_option"], element["options"])
+
+    def test_no_remind_from_means_no_initial_date(self):
+        task_id = self.seed_task(remind_from=None)
+        self.assertNotIn("initial_date", self.blocks(task_id)["remind_block"])
+
+
+class ModalFieldValidationTests(EditModalSubmissionTests):
+    def addtask_ack(self, **overrides):
+        values = {
+            "assignee_block": {"assignee_select": {"selected_user": ALICE}},
+            "description_block": {"description_input": {"value": "x"}},
+            "due_block": {"due_input": {"selected_date": "2026-08-20"}},
+            "priority_block": {"priority_select": {"selected_option": {"value": "HIGH"}}},
+            "remind_block": {"remind_input": {"selected_date": None}},
+        }
+        values.update(overrides)
+        view = {"private_metadata": json.dumps({"channel_id": CHANNEL}), "state": {"values": values}}
+        ack = mock.Mock()
+        self.handler("view", "addtask_modal")(ack, {"user": {"id": CREATOR}}, view, self.client)
+        return ack
+
+    def test_addtask_required_fields_error_inline(self):
+        cases = {
+            "assignee_block": {"assignee_block": {"assignee_select": {"selected_user": None}}},
+            "description_block": {"description_block": {"description_input": {"value": "   "}}},
+            "due_block": {"due_block": {"due_input": {"selected_date": None}}},
+        }
+        for block_id, override in cases.items():
+            with self.subTest(block_id=block_id):
+                ack = self.addtask_ack(**override)
+                self.assertEqual(ack.call_args.kwargs.get("response_action"), "errors")
+                self.assertIn(block_id, ack.call_args.kwargs["errors"])
+        self.assertIsNone(main.get_task(1), "no task may be created from an invalid form")
+
+    def test_edit_required_fields_error_inline_and_write_nothing(self):
+        task_id = self.seed_task()
+        before = self.row(task_id)
+        for block_id, view in (
+            ("description_block", self.edit_view(task_id, description="  ")),
+            ("due_block", self.edit_view(task_id, due=None)),
+        ):
+            with self.subTest(block_id=block_id):
+                ack = self.submit(view)
+                self.assertEqual(ack.call_args.kwargs.get("response_action"), "errors")
+                self.assertIn(block_id, ack.call_args.kwargs["errors"])
+        self.assertEqual(self.row(task_id), before)
+
+    def test_blank_remind_date_keeps_the_existing_one(self):
+        task_id = self.seed_task(remind_from="2026-08-15")
+
+        self.submit(self.edit_view(task_id, description="changed", remind_from=None))
+
+        row = self.row(task_id)
+        self.assertEqual(row["remind_from"], "2026-08-15")
+        self.assertEqual(row["description"], "changed")
+
+    def test_priority_change_from_the_modal_resets_the_cadence(self):
+        task_id = self.seed_task(priority="LOW")
+        conn = sqlite3.connect(self.db_path)
+        conn.execute("UPDATE tasks SET last_reminded_at = '2026-08-10T09:00:00-04:00'")
+        conn.commit()
+        conn.close()
+
+        self.submit(self.edit_view(task_id, priority="HIGH"))
+
+        self.assertIsNone(self.row(task_id)["last_reminded_at"])
+
+    def test_task_deleted_before_submit_acks_and_explains(self):
+        ack = self.submit(self.edit_view(999))
+
+        ack.assert_called_once_with()
+        self.assertIn("No task #999", self.client.chat_postEphemeral.call_args.kwargs["text"])
+
+
 if __name__ == "__main__":
     unittest.main()

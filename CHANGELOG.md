@@ -8,6 +8,19 @@ bot logs it at startup (`TaskBot vX.Y.Z starting`). Each version has a matching 
 Every version deploys the usual way (pull, then `pm2 restart taskbot`) unless its entry says
 otherwise. Versions with extra deploy steps also have an entry in `HANDOFF.md`.
 
+## 1.0.22
+
+- **H4: Step 3 has full test coverage.** Tests only; no code changes. Earlier versions
+  already added tests for edit and add-task submissions, confirmations and the Done button.
+  `tests/test_step3_modals.py` now also covers:
+  - a bare `/addtask` opening its modal;
+  - the Edit button opening the edit modal, and its missing-task reply;
+  - the edit modal pre-filling from the task;
+  - inline errors for each required field in both modals, with nothing written;
+  - a blank remind date keeping the existing one;
+  - a priority change from the modal resetting the cadence;
+  - a task that vanishes before submit.
+
 ## 1.0.21
 
 - **H3: docs brought up to date.** Docs only; no code changes.
