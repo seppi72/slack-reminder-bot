@@ -8,6 +8,26 @@ bot logs it at startup (`TaskBot vX.Y.Z starting`). Each version has a matching 
 Every version deploys the usual way (pull, then `pm2 restart taskbot`) unless its entry says
 otherwise. Versions with extra deploy steps also have an entry in `HANDOFF.md`.
 
+## 1.0.14
+
+- **S1: descriptions can no longer ping a whole channel, and are stored in one encoding.**
+  - A description containing `<!here>`, `<!channel>`, `<!everyone>` or a user-group mention
+    was posted verbatim into every reminder, so it really notified everyone in the channel,
+    hourly for HIGH and overdue tasks. Rendering now shows these as plain text such as
+    `@here`. User mentions, channel mentions and links stay live.
+  - Typed commands can arrive with `&`, `<` and `>` entity-escaped, while modal input
+    arrives raw, so stored descriptions were a mix. A typed `R&D` reopened in the edit modal
+    as `R&amp;D`. Every input path now runs `normalize_description()`, so the DB holds plain
+    text only.
+  - Every message that shows a description now goes through `format_description()`
+    (truncate, then escape). This covers reminders, the Done update, `notify_done` DMs, the
+    `/done` and `/addtask` confirmations, edit confirmations and the weekly report.
+- New `_migrate_data()` step 1 decodes existing descriptions once, tracked in
+  `PRAGMA user_version`. **Extra deploy step:** back up `tasks.db` first. See `HANDOFF.md`,
+  "v1.0.14".
+- Typed `/edit` and the edit modal share a single `format_change()` for confirmation lines.
+- Added `tests/test_descriptions.py`.
+
 ## 1.0.13
 
 - **R10: email-based `/register` and `/unregister` work when Slack auto-links the email.**

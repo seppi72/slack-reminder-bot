@@ -54,7 +54,19 @@ components (modals & buttons), slash commands, hourly reminders, weekly report, 
 `ALTER TABLE`s in any columns added since the table was first created. This means upgrading a
 deployment is just a restart, never a manual migration — new columns must be added to
 `_migrate_columns()`, not just the `CREATE TABLE` statement, or existing production DBs won't
-pick them up.
+pick them up. One-time *data* fixes go in `_migrate_data()` instead, as numbered
+`if version < N` steps tracked in SQLite's `PRAGMA user_version`. Never edit a step that has
+shipped, because production has already run it.
+
+**Task descriptions** are stored as plain text and escaped only when rendered. Every input
+path (typed `/addtask`, typed `/edit`, both modals) runs `normalize_description()`, which
+decodes the `&lt; &gt; &amp;` entities slash-command text can arrive with. Every place that
+puts a description into a message runs `format_description()`: it truncates to
+`MAX_RENDERED_DESCRIPTION_CHARS` and escapes for mrkdwn. User mentions, channel mentions and
+links stay live. Special mentions (`<!here>`, `<!channel>`, `<!everyone>`, `<!subteam^…>`)
+become inert `@here`-style text, because otherwise a reminder would ping the whole channel on
+every run. The edit modal's `initial_value` uses the stored plain text directly, since
+`plain_text_input` is not mrkdwn. A new render site must use `format_description()`.
 
 **Registration model**: a person must be `/register`ed (one real private Slack channel per
 assignee, tracked in `registrations` keyed by `assignee_id`) before their tasks generate

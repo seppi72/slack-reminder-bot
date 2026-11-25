@@ -16,7 +16,7 @@ from slack_sdk.http_retry.builtin_handlers import RateLimitErrorRetryHandler
 from apscheduler.schedulers.background import BackgroundScheduler
 
 # Bumped once per release; see CHANGELOG.md for what each version changed.
-__version__ = "1.0.13"
+__version__ = "1.0.14"
 
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger("task-bot")
@@ -147,6 +147,66 @@ def truncate_description(description, limit=MAX_RENDERED_DESCRIPTION_CHARS):
     if len(description) <= limit:
         return description
     return description[: limit - 1].rstrip() + "…"
+
+
+# Task descriptions: stored as PLAIN text, escaped only when rendered.
+#
+# Slash-command text can arrive with &, < and > HTML-escaped (Slack's mrkdwn encoding),
+# while modal input always arrives raw — so storing input as-is left the DB with two
+# encodings (a typed "R&D" pre-filled the edit modal as "R&amp;D"). Every input path
+# runs normalize_description() so the DB only ever holds plain text, and every mrkdwn
+# render site runs format_description().
+#
+# Rendering also neutralizes Slack's special mentions (<!here>, <!channel>,
+# <!everyone>, <!subteam^…>): posted verbatim they really notify, and a reminder
+# re-posts its description every hour. User mentions, channel mentions and links are
+# kept working.
+_ENTITY_DECODES = (("&lt;", "<"), ("&gt;", ">"), ("&amp;", "&"))  # &amp; last, so
+# "&amp;lt;" decodes once to "&lt;", not twice to "<"
+_ANGLE_SEQUENCE_RE = re.compile(r"<[^<>]*>")
+_KEPT_SEQUENCE_RE = re.compile(
+    r"^<(?:@[UW][A-Z0-9]+|#C[A-Z0-9]+|(?:https?|mailto):[^\s|>]+)(?:\|[^>]*)?>$"
+)
+_SPECIAL_MENTION_RE = re.compile(r"^<!(?P<name>[a-z]+)(?:\^[^|>]*)?(?:\|(?P<label>[^>]*))?>$")
+
+
+def normalize_description(text):
+    """Decode Slack's &lt; &gt; &amp; entities, so a description is stored as the plain
+    text the person typed whichever way it came in."""
+    for entity, char in _ENTITY_DECODES:
+        text = text.replace(entity, char)
+    return text
+
+
+def _escape_mrkdwn(text):
+    return text.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+
+
+def render_description(description):
+    """A stored (plain-text) description as safe mrkdwn: & < > escaped, user/channel
+    mentions and links kept as live control sequences, and special mentions turned into
+    inert text (<!here> -> "@here", <!subteam^S1|@design> -> "@design")."""
+    out, pos = [], 0
+    for match in _ANGLE_SEQUENCE_RE.finditer(description):
+        out.append(_escape_mrkdwn(description[pos:match.start()]))
+        token = match.group(0)
+        special = _SPECIAL_MENTION_RE.match(token)
+        if _KEPT_SEQUENCE_RE.match(token):
+            out.append(token)
+        elif special:
+            out.append(_escape_mrkdwn(special.group("label") or f"@{special.group('name')}"))
+        else:
+            out.append(_escape_mrkdwn(token))
+        pos = match.end()
+    out.append(_escape_mrkdwn(description[pos:]))
+    return "".join(out)
+
+
+def format_description(description):
+    """How a description appears in any message: truncated, then rendered. Escaping can
+    grow the text up to 5x (& -> &amp;), so 500 raw chars stay under a section's
+    3000-char limit."""
+    return render_description(truncate_description(description))
 
 
 def effective_priority(task, today_date):
@@ -415,6 +475,7 @@ def init_db():
     conn.commit()
     conn.close()
     _migrate_columns()
+    _migrate_data()
 
 
 def _migrate_columns():
@@ -433,6 +494,31 @@ def _migrate_columns():
     if "last_reminded_at" not in existing_cols:
         conn.execute("ALTER TABLE tasks ADD COLUMN last_reminded_at TEXT")
     conn.commit()
+    conn.close()
+
+
+def _migrate_data():
+    """One-time data fixes, each applied once and tracked in SQLite's own
+    PRAGMA user_version (0 on any DB created before this existed). Add a new step as the
+    next `if version < N` block; never edit an old one, since it has already run on
+    production. Columns still go in _migrate_columns()."""
+    conn = get_conn()
+    version = conn.execute("PRAGMA user_version").fetchone()[0]
+
+    if version < 1:
+        # Descriptions are stored as plain text from 1.0.14 on (see
+        # normalize_description); decode the Slack entities older typed ones kept.
+        rows = conn.execute("SELECT task_id, description FROM tasks").fetchall()
+        for row in rows:
+            normalized = normalize_description(row["description"])
+            if normalized != row["description"]:
+                conn.execute(
+                    "UPDATE tasks SET description = ? WHERE task_id = ?",
+                    (normalized, row["task_id"]),
+                )
+        conn.execute("PRAGMA user_version = 1")
+        conn.commit()
+
     conn.close()
 
 
@@ -547,6 +633,7 @@ def validate_edit_fields(task, raw_fields):
     for field, raw_value in raw_fields.items():
         value = (raw_value or "").strip()
         if field == "description":
+            value = normalize_description(value).strip()
             if not value:
                 return None, "description", "The `description` can't be empty."
         elif field == "priority":
@@ -578,6 +665,14 @@ def validate_edit_fields(task, raw_fields):
             return None, "remind_from", "The `remind_from` date has to be on or before the due date."
 
     return validated, None, None
+
+
+def format_change(field, old, new):
+    """One '• field: old -> new' line of an edit confirmation (typed /edit and modal)."""
+    if field == "description":
+        old, new = format_description(old), format_description(new)
+    cadence_note = " (reminder cadence reset)" if field == "priority" else ""
+    return f"• {field}: {old if old is not None else '(none)'} -> {new}{cadence_note}"
 
 
 def apply_edit(task_id, task, validated):
@@ -817,7 +912,7 @@ def handle_task(ack, respond, command, client):
         if assignee_id is None:
             return
 
-    description = rest_match.group("description").strip()
+    description = normalize_description(rest_match.group("description")).strip()
     due_date = rest_match.group("due_date")
 
     try:
@@ -849,7 +944,7 @@ def handle_task(ack, respond, command, client):
         else ""
     )
     respond(
-        f'Task #{task_id} created for <@{assignee_id}>: "{description}" — '
+        f'Task #{task_id} created for <@{assignee_id}>: "{format_description(description)}" — '
         f"due {due_date} (ET), priority {priority}{reminder_note}"
     )
 
@@ -1213,7 +1308,7 @@ def notify_done(client, task, actor_id):
         try:
             client.chat_postMessage(
                 channel=user_id,
-                text=f'Task #{task["task_id"]} ("{task["description"]}") was marked done.',
+                text=f'Task #{task["task_id"]} ("{format_description(task["description"])}") was marked done.',
             )
         except Exception:
             logger.exception("Failed to DM %s about task #%s", user_id, task["task_id"])
@@ -1241,7 +1336,7 @@ def handle_done(ack, respond, command, client):
 
     mark_done(task_id)
 
-    respond(f'Task #{task_id} ("{task["description"]}") marked done.')
+    respond(f'Task #{task_id} ("{format_description(task["description"])}") marked done.')
     notify_done(client, task, command["user_id"])
 
 
@@ -1294,9 +1389,7 @@ def handle_edit(ack, respond, command, client):
         return
 
     lines = [f"Task #{task_id} updated:"]
-    for field, old, new in changes:
-        cadence_note = " (reminder cadence reset)" if field == "priority" else ""
-        lines.append(f"• {field}: {old if old is not None else '(none)'} -> {new}{cadence_note}")
+    lines.extend(format_change(field, old, new) for field, old, new in changes)
 
     respond("\n".join(lines))
 
@@ -1305,7 +1398,9 @@ def handle_edit(ack, respond, command, client):
 def handle_addtask_submission(ack, body, view, client):
     values = view["state"]["values"]
     assignee_id = values["assignee_block"]["assignee_select"]["selected_user"]
-    description = (values["description_block"]["description_input"]["value"] or "").strip()
+    description = normalize_description(
+        values["description_block"]["description_input"]["value"] or ""
+    ).strip()
     due_date = values["due_block"]["due_input"]["selected_date"]
     priority_option = values["priority_block"]["priority_select"]["selected_option"]
     priority = priority_option["value"] if priority_option else DEFAULT_PRIORITY
@@ -1335,7 +1430,7 @@ def handle_addtask_submission(ack, body, view, client):
 
     reminder_note = f" — reminders start {remind_from} (ET)" if remind_from else ""
     text = (
-        f'Task #{task_id} created for <@{assignee_id}>: "{description}" — '
+        f'Task #{task_id} created for <@{assignee_id}>: "{format_description(description)}" — '
         f"due {due_date} (ET), priority {priority}{reminder_note}"
     )
 
@@ -1389,9 +1484,7 @@ def handle_edit_submission(ack, body, view, client):
         text = f"No changes — task #{task_id} already matched what you specified."
     else:
         lines = [f"Task #{task_id} updated:"]
-        for field, old, new in changes:
-            cadence_note = " (reminder cadence reset)" if field == "priority" else ""
-            lines.append(f"• {field}: {old if old is not None else '(none)'} -> {new}{cadence_note}")
+        lines.extend(format_change(field, old, new) for field, old, new in changes)
         text = "\n".join(lines)
 
     notify_user(client, channel_id, editor_id, text)
@@ -1428,7 +1521,7 @@ def handle_mark_done_action(ack, body, client):
                 "text": {
                     "type": "mrkdwn",
                     "text": f'✅ [{effective_priority(task, now_est().date())}] #{task_id} '
-                            f'{truncate_description(task["description"])} — marked done by <@{actor_id}>',
+                            f'{format_description(task["description"])} — marked done by <@{actor_id}>',
                 },
             }],
         )
@@ -1472,7 +1565,7 @@ def build_task_block(assignee_id, task, today_date):
             "text": (
                 f"<@{assignee_id}>\n"
                 f'• [{eff_priority}] #{task["task_id"]} '
-                f'{truncate_description(task["description"])} — due {task["due_date"]}'
+                f'{format_description(task["description"])} — due {task["due_date"]}'
             ),
         },
     }
@@ -1680,13 +1773,13 @@ def build_weekly_report_sections(assignee_tasks, window_start, today_date):
     for t in sorted(done, key=lambda t: t["completed_at"] or ""):
         done_date = t["completed_at"][:10] if t["completed_at"] else "unknown date"
         completed.append(
-            f'• #{t["task_id"]} {truncate_description(t["description"])} (done {done_date})'
+            f'• #{t["task_id"]} {format_description(t["description"])} (done {done_date})'
         )
 
     overdue = [f"⏳ *Backlog / overdue ({len(backlog)})*"]
     for t in sorted(backlog, key=lambda t: t["due_date"]):
         overdue.append(
-            f'• #{t["task_id"]} {truncate_description(t["description"])} — was due {t["due_date"]}'
+            f'• #{t["task_id"]} {format_description(t["description"])} — was due {t["due_date"]}'
         )
 
     upcoming = [f"📌 *To do ({len(todo)})*"]
@@ -1694,7 +1787,7 @@ def build_weekly_report_sections(assignee_tasks, window_start, today_date):
         todo, key=lambda t: (PRIORITY_RANK.get(t["priority"], UNKNOWN_PRIORITY_RANK), t["due_date"])
     ):
         upcoming.append(
-            f'• [{t["priority"]}] #{t["task_id"]} {truncate_description(t["description"])} '
+            f'• [{t["priority"]}] #{t["task_id"]} {format_description(t["description"])} '
             f'— due {t["due_date"]}'
         )
 

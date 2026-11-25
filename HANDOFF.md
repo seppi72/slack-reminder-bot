@@ -200,3 +200,58 @@ environment the bot runs in. Install into the environment PM2 actually uses:
 Reinstall the versions you noted in step 2 with
 `<interpreter> -m pip install slack_bolt==<old> slack_sdk==<old> APScheduler==<old> python-dotenv==<old>`,
 then `pm2 restart taskbot`. There is nothing to undo in the database.
+
+## v1.0.14: Description storage and rendering
+
+**What changed**
+
+Task descriptions are now stored as plain text and escaped only when the bot posts them.
+Typed slash-command text can arrive with `&`, `<` and `>` entity-escaped (`&amp;` and so
+on), while modal text arrives raw, so the DB held a mix of both. Every input path now
+decodes those entities before saving. Every message that shows a description now escapes it
+for Slack's mrkdwn format. User mentions, channel mentions and links still work. `<!here>`,
+`<!channel>`, `<!everyone>` and user-group mentions are shown as plain `@here`-style text
+that notifies nobody.
+
+The first start on v1.0.14 runs a **one-time data migration**. It decodes the entities in
+existing descriptions (for example `R&amp;D` becomes `R&D`) and records that it ran by
+setting SQLite's `PRAGMA user_version` to 1. It never runs again after that.
+
+**Why**
+
+A description containing `<!here>` or `<!channel>` was posted verbatim. Slack treats that as
+a real mention, so every reminder for that task notified the assignee, both team leaders and
+the owner. For HIGH and overdue tasks that is every hour. Separately, a task created by
+typing `R&D` opened in the edit modal as the literal `R&amp;D`.
+
+The fix doesn't depend on whether Slack escapes slash-command text. If it does, the
+migration and the input decoding fix the stored text. If it doesn't, both are no-ops, and
+render-time escaping is correct either way.
+
+**How to test before deploying to the droplet**
+
+- `tests/test_descriptions.py`. It covers decoding, rendering, the migration (applied once
+  and only once), the edit-modal round trip, and checks that no reminder, report, Done
+  update or notification ever contains `<!`.
+- On a copy of the production DB:
+  `cp tasks.db /tmp/tasks-test.db`. Run the bot (or just
+  `python -c "import main; main.DB_PATH='/tmp/tasks-test.db'; main.init_db()"` with dummy
+  tokens) against the copy. Then
+  `sqlite3 /tmp/tasks-test.db "PRAGMA user_version; SELECT task_id, description FROM tasks WHERE description LIKE '%&%';"`
+  should show `1` and no leftover `&amp;`, `&lt;` or `&gt;`.
+
+**Deploy steps**
+
+1. Back up the DB first, because the migration rewrites rows:
+   `sqlite3 tasks.db ".backup tasks-before-v1.0.14.db"`.
+2. Pull, then `pm2 restart taskbot`.
+3. `pm2 logs taskbot`. Confirm `TaskBot v1.0.14 starting` and no exceptions.
+4. `sqlite3 tasks.db "PRAGMA user_version;"` should print `1`.
+
+**Rollback**
+
+Check out the previous version and restart. Older code reads the decoded descriptions fine;
+at worst, a description containing a raw `<` renders oddly. For a byte-for-byte rollback of
+the data too, stop the bot and restore the backup from step 1
+(`cp tasks-before-v1.0.14.db tasks.db`). That loses any tasks created or changed since the
+deploy.

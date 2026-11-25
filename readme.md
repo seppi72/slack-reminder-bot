@@ -267,9 +267,13 @@ SQLite database at `tasks.db`, two tables:
 - **`registrations`** — `assignee_id` (primary key), `channel_id`,
   `channel_name`, `email`, `registered_by`, `registered_at`.
 
-Schema migrations for new columns run automatically on startup (`init_db()`),
-so upgrading an existing deployment is just a restart — no manual `ALTER
-TABLE` needed.
+Schema migrations for new columns, and one-time data fixes, run automatically on
+startup (`init_db()`). Upgrading an existing deployment is just a restart, with no
+manual `ALTER TABLE` needed.
+
+Descriptions are stored exactly as typed. When the bot posts one, `@here`,
+`@channel` and `@everyone` inside it show up as plain text, so a reminder never
+pings the whole channel.
 
 ## Gotchas
 
