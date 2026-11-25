@@ -233,10 +233,11 @@ render-time escaping is correct either way.
 - `tests/test_descriptions.py`. It covers decoding, rendering, the migration (applied once
   and only once), the edit-modal round trip, and checks that no reminder, report, Done
   update or notification ever contains `<!`.
-- On a copy of the production DB:
-  `cp tasks.db /tmp/tasks-test.db`. Run the bot (or just
-  `python -c "import main; main.DB_PATH='/tmp/tasks-test.db'; main.init_db()"` with dummy
-  tokens) against the copy. Then
+- On a copy of the production DB, on the droplet in the bot's directory (the real `.env` is
+  needed, because importing `main` makes Bolt verify the token with `auth.test`):
+  `cp tasks.db /tmp/tasks-test.db`, then
+  `<interpreter> -c "import main; main.DB_PATH='/tmp/tasks-test.db'; main.init_db()"`. This
+  migrates the copy only and doesn't start the bot. Then
   `sqlite3 /tmp/tasks-test.db "PRAGMA user_version; SELECT task_id, description FROM tasks WHERE description LIKE '%&%';"`
   should show `1` and no leftover `&amp;`, `&lt;` or `&gt;`.
 
