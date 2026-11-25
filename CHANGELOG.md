@@ -8,6 +8,22 @@ bot logs it at startup (`TaskBot vX.Y.Z starting`). Each version has a matching 
 Every version deploys the usual way (pull, then `pm2 restart taskbot`) unless its entry says
 otherwise. Versions with extra deploy steps also have an entry in `HANDOFF.md`.
 
+## 1.0.3
+
+- **B2: the weekly report no longer fails for people with many tasks.** The whole report used
+  to go into one section block. Slack caps a section at 3000 characters, so anyone with about
+  35 or more tasks got `invalid_blocks` and no report at all. The report is now packed into
+  several section blocks, each heading starting a new one, and every block stays under 2900
+  characters. If it needs more than 50 blocks (Slack's per-message cap), it is posted as
+  several messages, labelled "(1/2)" and so on, spaced like the hourly reminders.
+- Descriptions are now shown at most 500 characters long (with "…") inside reminder blocks,
+  the Done-button confirmation and the weekly report. The full text is still stored. Without
+  this cap, one very long description could exceed a block's limit by itself, and that
+  task's reminder would fail every hour.
+- `build_weekly_report_text()` is replaced by `build_weekly_report_sections()`,
+  `sections_to_blocks()` and `build_weekly_report_messages()`.
+- Added `tests/test_weekly_report.py`.
+
 ## 1.0.2
 
 - **B1: the edit modal now shows its "remind date" error inline.** When a submitted edit had

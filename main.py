@@ -15,7 +15,7 @@ from slack_sdk.errors import SlackApiError
 from apscheduler.schedulers.background import BackgroundScheduler
 
 # Bumped once per release; see CHANGELOG.md for what each version changed.
-__version__ = "1.0.2"
+__version__ = "1.0.3"
 
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger("task-bot")
@@ -110,6 +110,22 @@ REMINDER_JITTER_BUFFER = timedelta(minutes=5)
 # to roughly 1 message/second/channel, so wait this long between consecutive posts
 # to the same channel.
 REMINDER_POST_DELAY_SECONDS = 1.1
+
+
+# Slack Block Kit limits: a section block's text is capped at 3000 characters and a
+# message at 50 blocks — exceed either and chat.postMessage fails with invalid_blocks,
+# so the whole message is lost. SECTION_TEXT_BUDGET leaves headroom under the 3000.
+SECTION_TEXT_BUDGET = 2900
+MAX_BLOCKS_PER_MESSAGE = 50
+# A task description is rendered at most this long inside a block (the full text stays
+# in the DB), so a single task line can never blow a section's limit on its own.
+MAX_RENDERED_DESCRIPTION_CHARS = 500
+
+
+def truncate_description(description, limit=MAX_RENDERED_DESCRIPTION_CHARS):
+    if len(description) <= limit:
+        return description
+    return description[: limit - 1].rstrip() + "…"
 
 
 def effective_priority(task, today_date):
@@ -1295,7 +1311,7 @@ def handle_mark_done_action(ack, body, client):
                 "text": {
                     "type": "mrkdwn",
                     "text": f'✅ [{effective_priority(task, now_est().date())}] #{task_id} '
-                            f'{task["description"]} — marked done by <@{actor_id}>',
+                            f'{truncate_description(task["description"])} — marked done by <@{actor_id}>',
                 },
             }],
         )
@@ -1339,7 +1355,7 @@ def build_task_block(assignee_id, task, today_date):
             "text": (
                 f"<@{assignee_id}>\n"
                 f'• [{eff_priority}] #{task["task_id"]} '
-                f'{task["description"]} — due {task["due_date"]}'
+                f'{truncate_description(task["description"])} — due {task["due_date"]}'
             ),
         },
     }
@@ -1485,43 +1501,78 @@ def send_hourly_reminders():
 
 # weekly report ---------------------------------------------------------------------------
 
-def build_weekly_report_text(assignee_tasks, week_start_date, today_date):
-    """Plain-text report body. Deliberately no <@user> mentions — this posts into
-    the person's own private channel, so there's nothing to tag."""
+def build_weekly_report_sections(assignee_tasks, week_start_date, today_date):
+    """The report as a list of sections, each a list of mrkdwn lines: the title, then
+    completed / backlog / to-do, each led by its heading. Deliberately no <@user>
+    mentions — this posts into the person's own private channel, so there's nothing to
+    tag."""
     done = [t for t in assignee_tasks if t["status"] == "done"]
     open_tasks = [t for t in assignee_tasks if t["status"] == "open"]
     backlog = [t for t in open_tasks if effective_priority(t, today_date) == "BACKLOG"]
     todo = [t for t in open_tasks if effective_priority(t, today_date) != "BACKLOG"]
 
-    lines = [
+    title = [
         f"*Weekly Report — {week_start_date.strftime('%b %d')} to {today_date.strftime('%b %d')}*"
     ]
 
-    lines.append(f"\n✅ *Completed this week ({len(done)})*")
-    if done:
-        for t in sorted(done, key=lambda t: t["completed_at"] or ""):
-            done_date = t["completed_at"][:10] if t["completed_at"] else "unknown date"
-            lines.append(f'• #{t["task_id"]} {t["description"]} (done {done_date})')
-    else:
-        lines.append("_none_")
+    completed = [f"✅ *Completed this week ({len(done)})*"]
+    for t in sorted(done, key=lambda t: t["completed_at"] or ""):
+        done_date = t["completed_at"][:10] if t["completed_at"] else "unknown date"
+        completed.append(
+            f'• #{t["task_id"]} {truncate_description(t["description"])} (done {done_date})'
+        )
 
-    lines.append(f"\n⏳ *Backlog / overdue ({len(backlog)})*")
-    if backlog:
-        for t in sorted(backlog, key=lambda t: t["due_date"]):
-            lines.append(f'• #{t["task_id"]} {t["description"]} — was due {t["due_date"]}')
-    else:
-        lines.append("_none_")
+    overdue = [f"⏳ *Backlog / overdue ({len(backlog)})*"]
+    for t in sorted(backlog, key=lambda t: t["due_date"]):
+        overdue.append(
+            f'• #{t["task_id"]} {truncate_description(t["description"])} — was due {t["due_date"]}'
+        )
 
-    lines.append(f"\n📌 *To do ({len(todo)})*")
-    if todo:
-        for t in sorted(todo, key=lambda t: (PRIORITY_RANK[t["priority"]], t["due_date"])):
-            lines.append(
-                f'• [{t["priority"]}] #{t["task_id"]} {t["description"]} — due {t["due_date"]}'
-            )
-    else:
-        lines.append("_none_")
+    upcoming = [f"📌 *To do ({len(todo)})*"]
+    for t in sorted(todo, key=lambda t: (PRIORITY_RANK[t["priority"]], t["due_date"])):
+        upcoming.append(
+            f'• [{t["priority"]}] #{t["task_id"]} {truncate_description(t["description"])} '
+            f'— due {t["due_date"]}'
+        )
 
-    return "\n".join(lines)
+    sections = [title, completed, overdue, upcoming]
+    for section in sections[1:]:
+        if len(section) == 1:
+            section.append("_none_")
+    return sections
+
+
+def sections_to_blocks(sections, budget=SECTION_TEXT_BUDGET):
+    """Pack mrkdwn lines into section blocks, each under Slack's 3000-char section
+    limit. Every section starts a new block; a section too long for one block is split
+    on line boundaries. Assumes no single line exceeds `budget` — callers guarantee that
+    by rendering descriptions through truncate_description()."""
+    blocks = []
+    for lines in sections:
+        current = []
+        for line in lines:
+            if current and len("\n".join(current + [line])) > budget:
+                blocks.append(current)
+                current = []
+            current.append(line)
+        if current:
+            blocks.append(current)
+    return [
+        {"type": "section", "text": {"type": "mrkdwn", "text": "\n".join(chunk)}}
+        for chunk in blocks
+    ]
+
+
+def build_weekly_report_messages(assignee_tasks, week_start_date, today_date):
+    """The report as a list of messages (each a list of blocks), split so no message
+    exceeds Slack's 50-block limit. Almost always exactly one message."""
+    blocks = sections_to_blocks(
+        build_weekly_report_sections(assignee_tasks, week_start_date, today_date)
+    )
+    return [
+        blocks[i:i + MAX_BLOCKS_PER_MESSAGE]
+        for i in range(0, len(blocks), MAX_BLOCKS_PER_MESSAGE)
+    ]
 
 
 def send_weekly_reports():
@@ -1544,14 +1595,19 @@ def send_weekly_reports():
     for reg in registrations:
         assignee_id = reg["assignee_id"]
         assignee_tasks = grouped.get(assignee_id, [])
-        report_text = build_weekly_report_text(assignee_tasks, week_start.date(), now.date())
+        messages = build_weekly_report_messages(assignee_tasks, week_start.date(), now.date())
 
         try:
-            app.client.chat_postMessage(
-                channel=reg["channel_id"],
-                text=f"Weekly report — {now.strftime('%b %d')}",
-                blocks=[{"type": "section", "text": {"type": "mrkdwn", "text": report_text}}],
-            )
+            for index, blocks in enumerate(messages):
+                if index > 0:
+                    # same per-channel pacing as the hourly reminders
+                    time.sleep(REMINDER_POST_DELAY_SECONDS)
+                part = f" ({index + 1}/{len(messages)})" if len(messages) > 1 else ""
+                app.client.chat_postMessage(
+                    channel=reg["channel_id"],
+                    text=f"Weekly report — {now.strftime('%b %d')}{part}",
+                    blocks=blocks,
+                )
             sent += 1
         except Exception:
             logger.exception("Failed to post weekly report to channel %s", reg["channel_id"])
