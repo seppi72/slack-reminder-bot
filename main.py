@@ -15,7 +15,7 @@ from slack_sdk.errors import SlackApiError
 from apscheduler.schedulers.background import BackgroundScheduler
 
 # Bumped once per release; see CHANGELOG.md for what each version changed.
-__version__ = "1.0.4"
+__version__ = "1.0.5"
 
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger("task-bot")
@@ -72,6 +72,9 @@ VALID_PRIORITIES = {"HIGH", "MEDIUM", "LOW"}
 DEFAULT_PRIORITY = "MEDIUM"
 
 PRIORITY_RANK = {"BACKLOG": 0, "HIGH": 1, "MEDIUM": 2, "LOW": 3}
+# sort position for a priority value that isn't in PRIORITY_RANK (a legacy or
+# hand-edited row) — last, rather than a KeyError that aborts the whole sort.
+UNKNOWN_PRIORITY_RANK = len(PRIORITY_RANK)
 
 # static_select options shared by the /addtask and /edit modals (order = HIGH -> LOW,
 # matching PRIORITY_RANK's urgency ordering).
@@ -319,6 +322,10 @@ def _migrate_columns():
     so a production DB from before this change doesn't break on the next deploy."""
     conn = get_conn()
     existing_cols = {row["name"] for row in conn.execute("PRAGMA table_info(tasks)").fetchall()}
+    # priority was added to CREATE TABLE (commit e186c35) without a migration, so a DB
+    # created before then would lack it. SQLite allows NOT NULL here because of the default.
+    if "priority" not in existing_cols:
+        conn.execute("ALTER TABLE tasks ADD COLUMN priority TEXT NOT NULL DEFAULT 'MEDIUM'")
     if "completed_at" not in existing_cols:
         conn.execute("ALTER TABLE tasks ADD COLUMN completed_at TEXT")
     if "remind_from" not in existing_cols:
@@ -1392,6 +1399,34 @@ def build_task_block(assignee_id, task, today_date):
     return [section, actions], summary
 
 
+def is_due_for_reminder(task, now):
+    """Whether an open task should be reminded on this run. Raises on a malformed row;
+    the caller skips that task rather than failing the run."""
+    # tasks scheduled for a future date (remind_from) stay silent until then —
+    # e.g. a task due in two weeks that shouldn't nag hourly starting today.
+    remind_from = task["remind_from"]
+    if remind_from:
+        remind_from_date = datetime.strptime(remind_from, "%Y-%m-%d").date()
+        if remind_from_date > now.date():
+            return False
+
+    eff_priority = effective_priority(task, now.date())
+    interval_hours = REMINDER_INTERVAL_HOURS.get(eff_priority, 1)
+
+    last_reminded_at = task["last_reminded_at"]
+    if last_reminded_at:
+        last_dt = datetime.fromisoformat(last_reminded_at)
+        if last_dt.tzinfo is None:
+            # every timestamp this file writes is offset-aware Eastern Time; a naive
+            # one can only be legacy/hand-written, so read it as Eastern too rather
+            # than crash on aware-minus-naive.
+            last_dt = last_dt.replace(tzinfo=EST_TZ)
+        if (now - last_dt) < (timedelta(hours=interval_hours) - REMINDER_JITTER_BUFFER):
+            return False  # not due again yet — this priority's interval hasn't elapsed
+
+    return True
+
+
 def send_hourly_reminders():
     now = now_est()
 
@@ -1407,24 +1442,19 @@ def send_hourly_reminders():
 
     due_tasks = []
     for t in tasks:
-        # tasks scheduled for a future date (remind_from) stay silent until then —
-        # e.g. a task due in two weeks that shouldn't nag hourly starting today.
-        remind_from = t["remind_from"]
-        if remind_from:
-            remind_from_date = datetime.strptime(remind_from, "%Y-%m-%d").date()
-            if remind_from_date > now.date():
-                continue
-
-        eff_priority = effective_priority(t, now.date())
-        interval_hours = REMINDER_INTERVAL_HOURS.get(eff_priority, 1)
-
-        last_reminded_at = t["last_reminded_at"]
-        if last_reminded_at:
-            last_dt = datetime.fromisoformat(last_reminded_at)
-            if (now - last_dt) < (timedelta(hours=interval_hours) - REMINDER_JITTER_BUFFER):
-                continue  # not due again yet — this priority's interval hasn't elapsed
-
-        due_tasks.append(t)
+        # One malformed row (a legacy 'YYYY-MM-DD HH:MM' due_date, a hand-edited value)
+        # must only cost that one task its reminder — not abort the whole run, which
+        # would silently stop reminders for everyone, every hour.
+        try:
+            if is_due_for_reminder(t, now):
+                due_tasks.append(t)
+        except Exception:
+            logger.exception(
+                "Skipping task #%s in reminders: unreadable row (due_date=%r, "
+                "remind_from=%r, priority=%r, last_reminded_at=%r)",
+                t["task_id"], t["due_date"], t["remind_from"], t["priority"],
+                t["last_reminded_at"],
+            )
 
     if not due_tasks:
         logger.info("No tasks due for a reminder this hour.")
@@ -1448,7 +1478,7 @@ def send_hourly_reminders():
         tasks_sorted = sorted(
             assignee_tasks,
             key=lambda t: (
-                PRIORITY_RANK[effective_priority(t, now.date())],
+                PRIORITY_RANK.get(effective_priority(t, now.date()), UNKNOWN_PRIORITY_RANK),
                 t["due_date"],
             ),
         )
@@ -1456,9 +1486,8 @@ def send_hourly_reminders():
         # One message per task, so each reminder gets its own notification preview
         # and can be acted on individually.
         for index, task in enumerate(tasks_sorted):
-            blocks, summary = build_task_block(assignee_id, task, now.date())
-
             try:
+                blocks, summary = build_task_block(assignee_id, task, now.date())
                 app.client.chat_postMessage(
                     channel=channel_id,
                     text=summary,
@@ -1519,10 +1548,24 @@ def build_weekly_report_sections(assignee_tasks, window_start, today_date):
     completed / backlog / to-do, each led by its heading. Deliberately no <@user>
     mentions — this posts into the person's own private channel, so there's nothing to
     tag."""
-    done = [t for t in assignee_tasks if t["status"] == "done"]
-    open_tasks = [t for t in assignee_tasks if t["status"] == "open"]
-    backlog = [t for t in open_tasks if effective_priority(t, today_date) == "BACKLOG"]
-    todo = [t for t in open_tasks if effective_priority(t, today_date) != "BACKLOG"]
+    done, backlog, todo = [], [], []
+    for t in assignee_tasks:
+        if t["status"] == "done":
+            done.append(t)
+            continue
+        if t["status"] != "open":
+            continue
+        try:
+            is_backlog = effective_priority(t, today_date) == "BACKLOG"
+        except Exception:
+            # same reasoning as the hourly job: one unreadable row only costs that
+            # task its line in the report, not the whole report.
+            logger.exception(
+                "Leaving task #%s out of the weekly report: unreadable due_date %r",
+                t["task_id"], t["due_date"],
+            )
+            continue
+        (backlog if is_backlog else todo).append(t)
 
     title = [
         f"*Weekly Report — {format_report_time(window_start)} to {today_date.strftime('%b %d')}*"
@@ -1542,7 +1585,9 @@ def build_weekly_report_sections(assignee_tasks, window_start, today_date):
         )
 
     upcoming = [f"📌 *To do ({len(todo)})*"]
-    for t in sorted(todo, key=lambda t: (PRIORITY_RANK[t["priority"]], t["due_date"])):
+    for t in sorted(
+        todo, key=lambda t: (PRIORITY_RANK.get(t["priority"], UNKNOWN_PRIORITY_RANK), t["due_date"])
+    ):
         upcoming.append(
             f'• [{t["priority"]}] #{t["task_id"]} {truncate_description(t["description"])} '
             f'— due {t["due_date"]}'
@@ -1612,9 +1657,9 @@ def send_weekly_reports():
     for reg in registrations:
         assignee_id = reg["assignee_id"]
         assignee_tasks = grouped.get(assignee_id, [])
-        messages = build_weekly_report_messages(assignee_tasks, window_start, now.date())
 
         try:
+            messages = build_weekly_report_messages(assignee_tasks, window_start, now.date())
             for index, blocks in enumerate(messages):
                 if index > 0:
                     # same per-channel pacing as the hourly reminders

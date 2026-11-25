@@ -8,6 +8,28 @@ bot logs it at startup (`TaskBot vX.Y.Z starting`). Each version has a matching 
 Every version deploys the usual way (pull, then `pm2 restart taskbot`) unless its entry says
 otherwise. Versions with extra deploy steps also have an entry in `HANDOFF.md`.
 
+## 1.0.5
+
+- **B4: one malformed task row can no longer stop reminders for everyone.** The hourly job
+  parses every open task before posting anything. One unreadable value used to raise out of
+  the whole job, so nobody got reminders, every hour. Examples are a legacy
+  `'YYYY-MM-DD HH:MM'` due date, a bad `remind_from` or `last_reminded_at`, or an unknown
+  priority. Now:
+  - Each task's eligibility check (`is_due_for_reminder()`) runs in its own try/except. A bad
+    row is logged at ERROR with its `task_id` and values, then skipped and never stamped.
+  - Building a reminder's blocks counts as part of posting it, so a failure there is
+    reported like a failed post.
+  - Sorting by priority no longer raises on an unknown value. Those tasks sort last
+    (`UNKNOWN_PRIORITY_RANK`).
+  - A naive (offset-less) `last_reminded_at` is read as Eastern Time instead of crashing on
+    the subtraction.
+  - The weekly report has the same per-task guard. A bad row is left out of that person's
+    report, and the rest still posts.
+- `_migrate_columns()` now also adds `priority` (defaulting to `MEDIUM`). Commit `e186c35`
+  added it to `CREATE TABLE` without a migration. The production DB already has the column,
+  so on the droplet this is a no-op.
+- Added `tests/test_robustness.py`.
+
 ## 1.0.4
 
 - **B3: weekend completions now appear in a weekly report.** "Completed this week" used to
