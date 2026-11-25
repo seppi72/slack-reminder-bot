@@ -16,7 +16,7 @@ from slack_sdk.http_retry.builtin_handlers import RateLimitErrorRetryHandler
 from apscheduler.schedulers.background import BackgroundScheduler
 
 # Bumped once per release; see CHANGELOG.md for what each version changed.
-__version__ = "1.0.12"
+__version__ = "1.0.13"
 
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger("task-bot")
@@ -192,6 +192,18 @@ PERSON_TOKEN_RE = re.compile(
     r'^(?:<@(?P<user_id>\w+)(?:\|[^>]*)?>|@(?P<username>[A-Za-z0-9_.\-]+)'
     r'|(?P<email>[^@\s]+@[^@\s]+\.[^@\s]+))$'
 )
+# With "Escape channels, users, and links" on for a slash command, Slack auto-links a
+# typed email and sends it as <mailto:a@b.com|a@b.com>. That has two @s and matches
+# neither EMAIL_RE nor PERSON_TOKEN_RE's email group, so unwrap it first.
+MAILTO_RE = re.compile(r'^<mailto:(?P<email>[^|>]+)(?:\|[^>]*)?>$')
+
+
+def unwrap_mailto(token):
+    """'<mailto:a@b.com|a@b.com>' -> 'a@b.com'; anything else is returned unchanged."""
+    match = MAILTO_RE.match(token)
+    return match.group("email") if match else token
+
+
 # Slack channel name rules: lowercase, no spaces/periods, letters/numbers/hyphens/underscores, max 80 chars.
 CHANNEL_NAME_RE = re.compile(r'^[a-z0-9][a-z0-9_-]{0,79}$')
 # /unregister takes just a single person reference — either a mention or an email —
@@ -856,7 +868,7 @@ def handle_register(ack, respond, command):
         )
         return
 
-    identifier = match.group("identifier").strip()
+    identifier = unwrap_mailto(match.group("identifier").strip())
     channel_name = match.group("channel_name").strip().lower()
 
     if not CHANNEL_NAME_RE.match(channel_name):
@@ -969,7 +981,7 @@ def handle_register(ack, respond, command):
 @app.command("/unregister")
 def handle_unregister(ack, respond, command):
     ack()
-    text = command.get("text", "").strip()
+    text = unwrap_mailto(command.get("text", "").strip())
 
     if not text:
         respond("Usage: `/unregister @person` or `/unregister email@company.com`")

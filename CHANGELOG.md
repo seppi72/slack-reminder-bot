@@ -8,6 +8,16 @@ bot logs it at startup (`TaskBot vX.Y.Z starting`). Each version has a matching 
 Every version deploys the usual way (pull, then `pm2 restart taskbot`) unless its entry says
 otherwise. Versions with extra deploy steps also have an entry in `HANDOFF.md`.
 
+## 1.0.13
+
+- **R10: email-based `/register` and `/unregister` work when Slack auto-links the email.**
+  With "Escape channels, users, and links" on, Slack can send a typed email as
+  `<mailto:a@b.com|a@b.com>`. That contains two `@` characters and matched neither pattern,
+  so the command replied "Couldn't parse". `unwrap_mailto()` strips the wrapper before
+  matching. A plain email works as before, and the stored registration email is the bare
+  address.
+- Added `tests/test_registration.py`.
+
 ## 1.0.12
 
 - **R7: modal confirmations are no longer lost.** A form submission has no `response_url`,
