@@ -128,5 +128,80 @@ class EditModalSubmissionTests(ModalTestBase):
         self.assertEqual(row["priority"], "HIGH")
 
 
+class AddTaskModalSubmissionTests(ModalTestBase):
+    def addtask_view(self, assignee=ALICE, description="Ship it", due="2026-08-20",
+                     priority="HIGH", remind_from=None, channel_id=CHANNEL):
+        return {
+            "private_metadata": json.dumps({"channel_id": channel_id}),
+            "state": {"values": {
+                "assignee_block": {"assignee_select": {"selected_user": assignee}},
+                "description_block": {"description_input": {"value": description}},
+                "due_block": {"due_input": {"selected_date": due}},
+                "priority_block": {"priority_select": {"selected_option": {"value": priority}}},
+                "remind_block": {"remind_input": {"selected_date": remind_from}},
+            }},
+        }
+
+    def submit(self, view):
+        ack = mock.Mock()
+        self.handler("view", "addtask_modal")(ack, {"user": {"id": CREATOR}}, view, self.client)
+        return ack
+
+    def test_creates_the_task_and_confirms_ephemerally_in_the_channel(self):
+        ack = self.submit(self.addtask_view())
+
+        ack.assert_called_once_with()
+        task = main.get_task(1)
+        self.assertEqual(
+            (task["description"], task["assignee_id"], task["due_date"], task["priority"]),
+            ("Ship it", ALICE, "2026-08-20", "HIGH"),
+        )
+        self.client.chat_postEphemeral.assert_called_once()
+        kwargs = self.client.chat_postEphemeral.call_args.kwargs
+        self.assertEqual((kwargs["channel"], kwargs["user"]), (CHANNEL, CREATOR))
+        self.assertIn("Task #1 created", kwargs["text"])
+        self.client.chat_postMessage.assert_not_called()
+
+    def test_confirmation_falls_back_to_a_dm_when_the_ephemeral_fails(self):
+        self.client.chat_postEphemeral.side_effect = RuntimeError("channel_not_found")
+
+        self.submit(self.addtask_view())
+
+        self.client.chat_postMessage.assert_called_once()
+        kwargs = self.client.chat_postMessage.call_args.kwargs
+        self.assertEqual(kwargs["channel"], CREATOR)
+        self.assertIn("Task #1 created", kwargs["text"])
+
+    def test_remind_after_due_is_an_inline_error(self):
+        ack = self.submit(self.addtask_view(due="2026-08-20", remind_from="2026-08-25"))
+
+        self.assertEqual(ack.call_args.kwargs.get("response_action"), "errors")
+        self.assertIn("remind_block", ack.call_args.kwargs["errors"])
+        self.assertIsNone(main.get_task(1))
+
+
+class EditModalConfirmationTests(EditModalSubmissionTests):
+    def test_edit_confirmation_falls_back_to_a_dm_when_the_ephemeral_fails(self):
+        task_id = self.seed_task()
+        self.client.chat_postEphemeral.side_effect = RuntimeError("not_in_channel")
+
+        self.submit(self.edit_view(task_id, description="changed"))
+
+        self.client.chat_postMessage.assert_called_once()
+        kwargs = self.client.chat_postMessage.call_args.kwargs
+        self.assertEqual(kwargs["channel"], EDITOR)
+        self.assertIn("updated", kwargs["text"])
+
+    def test_no_channel_in_metadata_still_confirms_by_dm(self):
+        task_id = self.seed_task()
+        view = self.edit_view(task_id, description="changed")
+        view["private_metadata"] = json.dumps({"task_id": task_id})
+
+        self.submit(view)
+
+        self.client.chat_postEphemeral.assert_not_called()
+        self.assertEqual(self.client.chat_postMessage.call_args.kwargs["channel"], EDITOR)
+
+
 if __name__ == "__main__":
     unittest.main()

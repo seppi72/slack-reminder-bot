@@ -104,7 +104,8 @@ are additive. Modal submissions are handled by `@app.view("addtask_modal")` and
 valid edit — a modal field error surfaces inline via `ack(response_action="errors", ...)`
 rather than a chat reply. Both modals carry the invoking channel (and, for edits, the task id)
 through `private_metadata` as JSON, since a view submission payload has no `channel_id` of its
-own; the confirmation posts back as a `chat_postEphemeral` into that channel. Every reminder
+own; the confirmation posts back as a `chat_postEphemeral` into that channel, falling back to
+a bot DM (`notify_user()`) when that channel is a DM or one the bot isn't in. Every reminder
 message (`build_task_block()`) also gets a "✅ Done" / "✏️ Edit" actions row — `mark_done_btn`
 reuses `mark_done()` and a shared `notify_done()` helper (also used by `/done`) and replaces the
 message via `chat_update` so the buttons can't be double-clicked; `edit_task_btn` opens the same

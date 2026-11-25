@@ -16,7 +16,7 @@ from slack_sdk.http_retry.builtin_handlers import RateLimitErrorRetryHandler
 from apscheduler.schedulers.background import BackgroundScheduler
 
 # Bumped once per release; see CHANGELOG.md for what each version changed.
-__version__ = "1.0.11"
+__version__ = "1.0.12"
 
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger("task-bot")
@@ -1167,6 +1167,30 @@ def handle_freechannel(ack, respond, command):
     )
 
 
+def notify_user(client, channel_id, user_id, text):
+    """Tell one user something privately, best-effort: an ephemeral message in
+    `channel_id` when there is one, else (or if that fails) a DM from the bot.
+
+    A modal submission has no response_url, so its confirmation goes back as an
+    ephemeral into the channel the slash command was typed in — which fails
+    (channel_not_found / not_in_channel) when that's a DM or a channel the bot isn't in.
+    Without the DM fallback the user never learns their task was created, and may
+    create it again."""
+    if channel_id:
+        try:
+            client.chat_postEphemeral(channel=channel_id, user=user_id, text=text)
+            return
+        except Exception:
+            logger.warning(
+                "Ephemeral to %s in %s failed; falling back to a DM", user_id, channel_id,
+                exc_info=True,
+            )
+    try:
+        client.chat_postMessage(channel=user_id, text=text)
+    except Exception:
+        logger.exception("Failed to DM %s", user_id)
+
+
 def notify_done(client, task, actor_id):
     """DM the assignee and creator that a task was marked done, skipping whichever of
     them triggered the action themselves. Shared by /done and the reminder message's
@@ -1304,12 +1328,7 @@ def handle_addtask_submission(ack, body, view, client):
     )
 
     metadata = json.loads(view.get("private_metadata") or "{}")
-    channel_id = metadata.get("channel_id")
-    if channel_id:
-        try:
-            client.chat_postEphemeral(channel=channel_id, user=created_by, text=text)
-        except Exception:
-            logger.exception("Failed to post addtask-modal confirmation to channel %s", channel_id)
+    notify_user(client, metadata.get("channel_id"), created_by, text)
 
 
 @app.view("edit_task_modal")
@@ -1324,13 +1343,7 @@ def handle_edit_submission(ack, body, view, client):
         # Task vanished (deleted/completed elsewhere) between modal-open and submit —
         # nothing sane to apply.
         ack()
-        if channel_id:
-            try:
-                client.chat_postEphemeral(
-                    channel=channel_id, user=editor_id, text=f"No task #{task_id} found — it may have changed."
-                )
-            except Exception:
-                logger.exception("Failed to post edit-modal not-found notice to channel %s", channel_id)
+        notify_user(client, channel_id, editor_id, f"No task #{task_id} found — it may have changed.")
         return
 
     values = view["state"]["values"]
@@ -1360,8 +1373,6 @@ def handle_edit_submission(ack, body, view, client):
     ack()
     changes = apply_edit(task_id, task, validated)
 
-    if not channel_id:
-        return
     if not changes:
         text = f"No changes — task #{task_id} already matched what you specified."
     else:
@@ -1371,10 +1382,7 @@ def handle_edit_submission(ack, body, view, client):
             lines.append(f"• {field}: {old if old is not None else '(none)'} -> {new}{cadence_note}")
         text = "\n".join(lines)
 
-    try:
-        client.chat_postEphemeral(channel=channel_id, user=editor_id, text=text)
-    except Exception:
-        logger.exception("Failed to post edit-modal confirmation to channel %s", channel_id)
+    notify_user(client, channel_id, editor_id, text)
 
 
 @app.action("mark_done_btn")

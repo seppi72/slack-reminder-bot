@@ -8,6 +8,18 @@ bot logs it at startup (`TaskBot vX.Y.Z starting`). Each version has a matching 
 Every version deploys the usual way (pull, then `pm2 restart taskbot`) unless its entry says
 otherwise. Versions with extra deploy steps also have an entry in `HANDOFF.md`.
 
+## 1.0.12
+
+- **R7: modal confirmations are no longer lost.** A form submission has no `response_url`,
+  so the "Task #N created" or "updated" confirmation went out as an ephemeral message in the
+  channel where the slash command was typed. That fails when the channel is a DM or one the
+  bot isn't in. The task was still saved, but the user was never told and might create it
+  again. A new `notify_user()` helper tries the ephemeral first and falls back to a bot DM.
+  It is used for the add-task confirmation and for every edit-modal reply, including when
+  the modal carries no channel at all.
+- `tests/test_step3_modals.py` now also covers `/addtask` modal submission and the DM
+  fallback.
+
 ## 1.0.11
 
 - **R4: a plain `@username` can no longer silently resolve to the wrong person.**
