@@ -8,6 +8,20 @@ bot logs it at startup (`TaskBot vX.Y.Z starting`). Each version has a matching 
 Every version deploys the usual way (pull, then `pm2 restart taskbot`) unless its entry says
 otherwise. Versions with extra deploy steps also have an entry in `HANDOFF.md`.
 
+## 1.0.21
+
+- **H3: docs brought up to date.** Docs only; no code changes.
+  - Renamed `claude.md` to `CLAUDE.md`. Case-sensitive systems, such as the Linux droplet
+    and CI, look for the uppercase name.
+  - `CLAUDE.md` no longer claims there's no test suite. It now explains how to run the tests,
+    how `tests/support.py` works, and the release routine (`__version__`, CHANGELOG, tag,
+    HANDOFF only for extra deploy steps).
+  - `HANDOFF.md`: fixed the stale "only Step 1 is done" intro, and added the missing Step 3
+    entry (modals and buttons, including the one-time "Interactivity & Shortcuts" step).
+  - `readme.md`: added a "Forms and buttons" section, which was entirely missing, and a
+    "Tests" section. Setup now includes the Interactivity step, and its numbering no longer
+    skips 3.
+
 ## 1.0.20
 
 - **E1: the hourly job makes fewer DB round trips.** It loads all registrations once per

@@ -18,7 +18,22 @@ python main.py                    # run the bot (Socket Mode — no public URL n
 
 Production is run under PM2: `pm2 start main.py --interpreter python3 --name taskbot`.
 
-There is no test suite, linter, or build step in this repo.
+Tests (stdlib `unittest`, no extra dependencies; no linter or build step):
+
+```bash
+.venv/bin/python -m unittest discover -s tests -p "test_*.py"   # whole suite
+.venv/bin/python -m unittest tests/test_weekly_report.py -v     # one module
+```
+
+Every test module imports `main` through `tests/support.py` (`load_main()`). It sets dummy
+tokens and swaps `slack_bolt.App` for a recorder, so importing never touches the network or the
+real `.env`, and `get_handler(kind, name)` returns the real `@app.command`/`@app.view`/
+`@app.action`/`@app.error` functions. Tests use a real temporary SQLite DB (patch `main.DB_PATH`)
+and a mocked Slack client, and assert on rows and posted payloads. Every fix should come with a
+regression test.
+
+Releases: bump `__version__` in `main.py`, add a `CHANGELOG.md` entry, and tag `vX.Y.Z`. Add a
+`HANDOFF.md` entry only when deploying takes more than pull + `pm2 restart taskbot`.
 
 Required `.env` (next to `main.py`; copy `.env.example` as a starting point). Every
 workspace-identifying value — tokens, channel/user IDs — lives here, never hardcoded in

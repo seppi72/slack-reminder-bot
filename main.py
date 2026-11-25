@@ -16,7 +16,7 @@ from slack_sdk.http_retry.builtin_handlers import RateLimitErrorRetryHandler
 from apscheduler.schedulers.background import BackgroundScheduler
 
 # Bumped once per release; see CHANGELOG.md for what each version changed.
-__version__ = "1.0.20"
+__version__ = "1.0.21"
 
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger("task-bot")

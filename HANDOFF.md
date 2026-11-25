@@ -2,8 +2,10 @@
 
 One section per change, newest appended at the bottom. Each entry covers what changed, why it
 changed, how to verify it before it goes near production, how to deploy it to the droplet, and
-how to back it out if it misbehaves. Four changes are planned in this round; only Step 1 is
-done so far.
+how to back it out if it misbehaves. Steps 1–3 were the original feature round, which became
+v1.0.0. Versioned entries (`vX.Y.Z`) come from the maintenance releases. Only versions whose
+deploy needs more than pull + `pm2 restart taskbot` get an entry here. `CHANGELOG.md` lists
+every version.
 
 ## Step 1: Per-task notifications
 
@@ -158,6 +160,49 @@ As with Step 1, there's no database rollback — no new column, no schema change
 no undoing either: with the code rolled back, `/edit` simply has no handler and Slack reports it
 as unrecognized again, which is harmless. Leaving it registered means a re-deploy doesn't need
 the manual admin step a second time.
+
+## Step 3: Mobile-friendly modals and reminder buttons
+
+**What changed**
+
+`/addtask` with no arguments opens a form: a user picker, a description box, date pickers
+for the due and remind dates, and a priority select. `/edit <task_id>` with no
+`field:value` pairs opens the same kind of form, pre-filled from the task. Typed usage of
+both commands is unchanged. Every reminder message now also carries "✅ Done" and
+"✏️ Edit" buttons. Done marks the task done, replaces the message with a button-free
+confirmation, and DMs the creator or assignee like `/done` does. Edit opens the edit form.
+
+The edit form runs the same `validate_edit_fields()`/`apply_edit()` as the typed `/edit`.
+Those two functions were pulled out of the command handler for this, so there's one set of
+rules. Form validation errors show inline under the field. No database columns were added.
+
+**Why**
+
+Typing quoted descriptions and `YYYY-MM-DD` dates by hand is error-prone on a phone. The
+form and the buttons make the common actions (create, edit, mark done) a few taps.
+
+**How to test before deploying to the droplet**
+
+`tests/test_step3_modals.py` (added in the v1.0.x maintenance round) covers opening the edit
+form, validating and applying form submissions, the confirmations, and the Done button.
+Manually: run `/addtask` with nothing after it, fill in the form, and confirm the task is
+created. Then wait for (or trigger) a reminder and use its Done and Edit buttons.
+
+**Deploy steps**
+
+1. **Enable interactivity first.** Go to [api.slack.com/apps](https://api.slack.com/apps),
+   open this app, then **Interactivity & Shortcuts**, and turn it on. Socket Mode needs no
+   Request URL. This is a one-time manual step. Without it, Slack silently drops the
+   modal-open requests and form submissions, and the buttons do nothing. No new OAuth scopes
+   are needed.
+2. Pull, then `pm2 restart taskbot`.
+3. With `pm2 logs taskbot` tailing, open each form once and click a reminder's buttons.
+
+**Rollback**
+
+Check out the previous version and restart. There's no schema change. With the code rolled
+back, the buttons on reminder messages already posted stop responding, which is harmless.
+Interactivity can stay enabled.
 
 ## v1.0.7: Pinned dependencies
 

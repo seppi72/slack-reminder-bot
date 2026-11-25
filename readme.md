@@ -35,6 +35,10 @@ instead of one noisy shared channel.
    is ever committed. Leaving `OWNER_ID`/`TEAM_LEADER_IDS` unset causes confusing,
    hard-to-diagnose invite failures (the bot logs a startup warning if either is
    missing), so this is the first thing to check if `/register` misbehaves.
+3. Turn on **Interactivity & Shortcuts** for the app at
+   [api.slack.com/apps](https://api.slack.com/apps). No Request URL is needed under Socket
+   Mode. The forms and the reminder buttons don't work without it. See
+   [Forms and buttons](#forms-and-buttons).
 4. Run with `python main.py` (or under PM2 for production — `pm2 start main.py
    --interpreter python3 --name taskbot`). It connects over Socket Mode, so no
    public URL or inbound webhook is needed.
@@ -179,6 +183,23 @@ It only touches **private channels that TaskBot itself created**, which is every
 channel `/register` makes. It refuses any other channel, even one the bot is a member
 of, so it can't rename an unrelated channel by accident.
 
+### Forms and buttons
+
+Easier on a phone than typing quoted text and dates:
+
+- **`/addtask`** with nothing after it opens a form with a person picker, description,
+  due date, priority and optional remind date.
+- **`/edit <task_id>`** with nothing after the id opens a form pre-filled with that
+  task. It checks the same rules as typed `/edit`, and shows errors under the field.
+  Leaving the remind date blank keeps the current one, so it can't be cleared here.
+- **Every reminder** has ✅ Done and ✏️ Edit buttons. Done marks the task done, swaps the
+  reminder for a confirmation (so it can't be clicked twice), and notifies the creator
+  or assignee like `/done`. Edit opens the edit form.
+
+Form confirmations come back as a private message in the channel where you ran the
+command, or as a DM from the bot if it can't post there. These need **Interactivity &
+Shortcuts** turned on for the app (see [Setup](#setup)), but no extra scopes.
+
 ## Reminders
 
 ### Hourly job
@@ -274,6 +295,17 @@ manual `ALTER TABLE` needed.
 Descriptions are stored exactly as typed. When the bot posts one, `@here`,
 `@channel` and `@everyone` inside it show up as plain text, so a reminder never
 pings the whole channel.
+
+## Tests
+
+```
+.venv/bin/python -m unittest discover -s tests -p "test_*.py"
+```
+
+Standard-library `unittest`, with no Slack connection or real `.env` needed. Each module
+uses a throwaway SQLite DB and a mocked Slack client. Release notes for every version
+are in `CHANGELOG.md`, and deploy runbooks for versions that need more than a restart
+are in `HANDOFF.md`.
 
 ## Gotchas
 
