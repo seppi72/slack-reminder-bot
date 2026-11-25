@@ -158,3 +158,45 @@ As with Step 1, there's no database rollback — no new column, no schema change
 no undoing either: with the code rolled back, `/edit` simply has no handler and Slack reports it
 as unrecognized again, which is harmless. Leaving it registered means a re-deploy doesn't need
 the manual admin step a second time.
+
+## v1.0.7: Pinned dependencies
+
+**What changed**
+
+`requirements.txt` now pins exact versions: `slack_bolt==1.30.0`, `slack_sdk==3.43.0`,
+`APScheduler==3.11.3` and `python-dotenv==1.2.2`. It used to list `dotenv`, which is a
+different PyPI package from `python-dotenv`, and pinned nothing at all. No code changed.
+
+**Why**
+
+Without pins, every fresh `pip install` picks up whatever is newest. APScheduler 4 is a
+breaking rewrite that removes `BackgroundScheduler`, so once it ships, an unpinned install
+would leave the bot unable to start. The pinned versions are the ones the test suite runs
+against. All of them support the droplet's Python 3.12.
+
+**How to test before deploying to the droplet**
+
+Run the suite locally: `.venv/bin/python -m unittest discover -s tests -p "test_*.py"`.
+
+**Deploy steps**
+
+On the droplet, plain `pip freeze` showed none of these packages, so `pip` there is not the
+environment the bot runs in. Install into the environment PM2 actually uses:
+
+1. `pm2 describe taskbot`. Note the `interpreter` path (for example `python3`, or a venv's
+   `.../bin/python`).
+2. Check what that interpreter has now:
+   `<interpreter> -m pip freeze | grep -iE 'slack|apscheduler|dotenv'`.
+3. Pull the change.
+4. `<interpreter> -m pip install -r requirements.txt`. If pip refuses with
+   `externally-managed-environment` (Ubuntu's system Python), the bot's packages were
+   probably installed some other way. Stop and check how before forcing anything.
+5. Smoke-test the imports:
+   `<interpreter> -c "import slack_bolt, slack_sdk, apscheduler, dotenv; print('ok')"`.
+6. `pm2 restart taskbot`, then `pm2 logs taskbot`. Look for `TaskBot v1.0.7 starting`.
+
+**Rollback**
+
+Reinstall the versions you noted in step 2 with
+`<interpreter> -m pip install slack_bolt==<old> slack_sdk==<old> APScheduler==<old> python-dotenv==<old>`,
+then `pm2 restart taskbot`. There is nothing to undo in the database.

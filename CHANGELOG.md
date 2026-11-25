@@ -8,6 +8,15 @@ bot logs it at startup (`TaskBot vX.Y.Z starting`). Each version has a matching 
 Every version deploys the usual way (pull, then `pm2 restart taskbot`) unless its entry says
 otherwise. Versions with extra deploy steps also have an entry in `HANDOFF.md`.
 
+## 1.0.7
+
+- **H1: dependencies are pinned.** `requirements.txt` now lists `slack_bolt==1.30.0`,
+  `slack_sdk==3.43.0`, `APScheduler==3.11.3` and `python-dotenv==1.2.2`. It used to list
+  `dotenv`, a different PyPI package, and pinned nothing. An unpinned install would break
+  the bot once APScheduler 4 ships, because 4 removes `BackgroundScheduler`.
+- **Extra deploy step:** reinstall the requirements into the interpreter PM2 uses. See
+  `HANDOFF.md`, "v1.0.7".
+
 ## 1.0.6
 
 - **S2 (non-decision half): `/freechannel` only touches channels TaskBot created.** It used

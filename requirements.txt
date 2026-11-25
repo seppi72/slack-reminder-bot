@@ -1,3 +1,7 @@
-dotenv
-slack_bolt
-apscheduler
+# Exact versions the test suite runs against. Bump deliberately, run the tests, and
+# note the change in CHANGELOG.md. APScheduler 4 is a breaking rewrite that removes
+# BackgroundScheduler, so stay on 3.x until main.py is ported.
+slack_bolt==1.30.0
+slack_sdk==3.43.0
+APScheduler==3.11.3
+python-dotenv==1.2.2

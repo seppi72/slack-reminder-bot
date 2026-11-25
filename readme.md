@@ -15,7 +15,9 @@ instead of one noisy shared channel.
 
 ## Setup
 
-1. Install dependencies (Slack Bolt, `apscheduler`, `python-dotenv`).
+1. Install dependencies: `python3 -m pip install -r requirements.txt`. Versions are
+   pinned to the ones the tests run against. Use the same interpreter PM2 runs the
+   bot with.
 2. Create a `.env` file next to `main.py` (copy `.env.example` as a starting point)
    with:
    ```

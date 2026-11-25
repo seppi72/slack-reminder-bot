@@ -12,7 +12,7 @@ is a single file, `main.py`.
 ## Commands
 
 ```bash
-pip install -r requirements.txt   # slack_bolt, apscheduler, dotenv (python-dotenv)
+pip install -r requirements.txt   # pinned: slack_bolt, slack_sdk, APScheduler 3.x, python-dotenv
 python main.py                    # run the bot (Socket Mode — no public URL needed)
 ```
 
