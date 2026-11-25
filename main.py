@@ -16,7 +16,7 @@ from slack_sdk.http_retry.builtin_handlers import RateLimitErrorRetryHandler
 from apscheduler.schedulers.background import BackgroundScheduler
 
 # Bumped once per release; see CHANGELOG.md for what each version changed.
-__version__ = "1.0.22"
+__version__ = "1.0.23"
 
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger("task-bot")
@@ -898,7 +898,7 @@ def build_edit_modal(task, private_metadata):
 # slash commands ---------------------------------------------------------------------------
 
 @app.command("/addtask")
-def handle_task(ack, respond, command, client):
+def handle_addtask(ack, respond, command, client):
     ack()
     text = command.get("text", "")
 
@@ -1191,13 +1191,18 @@ def handle_unregister(ack, respond, command):
     # name_taken. Rename it out of the way first so the original name is immediately
     # available again.
     archived_name = f"{channel_name}-archived-{int(now_est().timestamp())}"[:80]
+    rename_note = ""
     try:
         app.client.conversations_rename(channel=channel_id, name=archived_name)
     except SlackApiError as e:
-        error_code = e.response.get("error") if e.response else str(e)
         logger.exception("conversations_rename failed for channel %s", channel_id)
         # Not fatal — proceed to archive anyway. The name just won't be freed up
-        # until this is renamed manually.
+        # until this is renamed, so say so rather than leaving a later /register
+        # to fail with name_taken.
+        rename_note = (
+            f" Couldn't rename it out of the way (`{slack_error_code(e)}`), so the name "
+            f"`{channel_name}` is still taken — run `/freechannel {channel_name}` to free it."
+        )
 
     archive_status = "archived"
     try:
@@ -1215,7 +1220,8 @@ def handle_unregister(ack, respond, command):
     delete_registration(assignee_id)
 
     respond(
-        f"Unregistered <@{assignee_id}>. Channel `{channel_name}` (<#{channel_id}>): {archive_status}. "
+        f"Unregistered <@{assignee_id}>. Channel `{channel_name}` (<#{channel_id}>): {archive_status}."
+        f"{rename_note} "
         "Their registration mapping has been removed either way — any of their open tasks "
         "will now be skipped by reminders/reports until they're registered again."
     )

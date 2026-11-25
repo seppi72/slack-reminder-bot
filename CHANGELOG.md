@@ -8,6 +8,16 @@ bot logs it at startup (`TaskBot vX.Y.Z starting`). Each version has a matching 
 Every version deploys the usual way (pull, then `pm2 restart taskbot`) unless its entry says
 otherwise. Versions with extra deploy steps also have an entry in `HANDOFF.md`.
 
+## 1.0.23
+
+- **H5: small cleanups.**
+  - The `/unregister` rename handler computed an `error_code` and never used it. A failed
+    rename (which leaves the channel name taken) was logged but not mentioned in the reply.
+    The reply now gives the Slack error code and says to run `/freechannel <name>`.
+  - Renamed the `/addtask` handler from `handle_task` to `handle_addtask`.
+  - The unused `force_refresh` parameter was already removed in 1.0.11.
+- Added `/unregister` rename tests to `tests/test_registration.py`.
+
 ## 1.0.22
 
 - **H4: Step 3 has full test coverage.** Tests only; no code changes. Earlier versions

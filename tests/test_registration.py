@@ -158,5 +158,30 @@ class RegisterRaceAndWelcomeTests(RegistrationTestBase):
         )
 
 
+class UnregisterRenameTests(RegistrationTestBase):
+    def setUp(self):
+        super().setUp()
+        main.add_registration(ASSIGNEE, "C_OLD", "someone-tasks", None, ADMIN)
+
+    def test_success_renames_then_archives(self):
+        reply = self.run_command("/unregister", f"<@{ASSIGNEE}>")
+
+        new_name = self.client.conversations_rename.call_args.kwargs["name"]
+        self.assertTrue(new_name.startswith("someone-tasks-archived-"))
+        self.client.conversations_archive.assert_called_once_with(channel="C_OLD")
+        self.assertNotIn("still taken", reply)
+
+    def test_rename_failure_is_reported_with_its_code_and_the_fix(self):
+        from slack_sdk.errors import SlackApiError
+        self.client.conversations_rename.side_effect = SlackApiError("x", {"error": "not_authorized"})
+
+        reply = self.run_command("/unregister", f"<@{ASSIGNEE}>")
+
+        self.client.conversations_archive.assert_called_once_with(channel="C_OLD")
+        self.assertIn("not_authorized", reply)
+        self.assertIn("/freechannel someone-tasks", reply)
+        self.assertIsNone(main.get_registration_by_assignee(ASSIGNEE))
+
+
 if __name__ == "__main__":
     unittest.main()
