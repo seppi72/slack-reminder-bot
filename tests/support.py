@@ -50,6 +50,11 @@ class RecordingApp:
     def action(self, name):
         return self._recorder("action", name)
 
+    def error(self, func):
+        # used bare, as @app.error
+        REGISTRY[("error", None)] = func
+        return func
+
     def __getattr__(self, name):
         # any other Bolt decorator/attribute main.py might grow (event, shortcut, ...)
         return mock.MagicMock()

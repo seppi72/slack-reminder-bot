@@ -8,6 +8,21 @@ bot logs it at startup (`TaskBot vX.Y.Z starting`). Each version has a matching 
 Every version deploys the usual way (pull, then `pm2 restart taskbot`) unless its entry says
 otherwise. Versions with extra deploy steps also have an entry in `HANDOFF.md`.
 
+## 1.0.18
+
+- **R8: an unexpected error now gets a reply instead of silence.** Every handler acks first,
+  so an exception after that ended the request with no reply. Examples are a Slack API error
+  from `views_open`, `users.list` or `chat_postEphemeral`, or a DB error. A global
+  `@app.error` handler, `handle_listener_error()`, now logs the exception with the payload
+  type and Slack error code. It replies "Sorry — something went wrong (`<code>`)" through
+  `respond` for slash commands, and through `notify_user()` for buttons and modals (using
+  the modal's channel from `private_metadata`). This was verified against a real Bolt `App`:
+  the handler receives `body`, `respond` and `client` for both commands and actions.
+- The remaining raw `chat_postEphemeral` calls in the Done and Edit button handlers now use
+  `notify_user()`.
+- New `slack_error_code()` helper. `tests/support.py` records `@app.error`.
+- Added `tests/test_error_handling.py`.
+
 ## 1.0.17
 
 - **R6: odd task ids get a usage reply instead of silence.** `/done ²` passed `isdigit()` and

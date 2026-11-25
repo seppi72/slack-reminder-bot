@@ -47,7 +47,16 @@ incomplete — check `.env` first when `/register` misbehaves.
 
 Everything lives in `main.py`, organized into clearly marked sections (search for the `# ---`
 banner comments): config, priority, non-working hours, command parsing, DB, interactive
-components (modals & buttons), slash commands, hourly reminders, weekly report, entry point.
+components (modals & buttons), slash commands, unhandled listener errors, hourly reminders,
+weekly report, entry point.
+
+**Errors after `ack()`**: every handler acks first, so an exception after that would otherwise
+end the request with no reply. Bolt sends any exception a listener raises to the global
+`@app.error` handler, `handle_listener_error()`. It logs the exception and tells the user
+something went wrong: through `respond` for slash commands, or through `notify_user()`
+(an ephemeral, falling back to a DM) for buttons and modals. Handlers therefore only need
+their own try/except where they can do something more specific, as with the existing
+`SlackApiError` replies.
 
 **Storage**: SQLite at `tasks.db` (created next to `main.py`), two tables — `tasks` and
 `registrations`. `init_db()` creates both and then runs `_migrate_columns()`, which

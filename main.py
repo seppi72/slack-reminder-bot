@@ -16,7 +16,7 @@ from slack_sdk.http_retry.builtin_handlers import RateLimitErrorRetryHandler
 from apscheduler.schedulers.background import BackgroundScheduler
 
 # Bumped once per release; see CHANGELOG.md for what each version changed.
-__version__ = "1.0.17"
+__version__ = "1.0.18"
 
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger("task-bot")
@@ -1516,7 +1516,7 @@ def handle_mark_done_action(ack, body, client):
 
     task = get_task(task_id)
     if task is None:
-        client.chat_postEphemeral(channel=channel_id, user=actor_id, text=f"No task #{task_id} found.")
+        notify_user(client, channel_id, actor_id, f"No task #{task_id} found.")
         return
 
     # A double-tap (common on mobile) runs this handler twice concurrently; both calls
@@ -1557,13 +1557,60 @@ def handle_edit_action(ack, body, client):
 
     task = get_task(task_id)
     if task is None:
-        client.chat_postEphemeral(channel=channel_id, user=actor_id, text=f"No task #{task_id} found.")
+        notify_user(client, channel_id, actor_id, f"No task #{task_id} found.")
         return
 
     client.views_open(
         trigger_id=body["trigger_id"],
         view=build_edit_modal(task, json.dumps({"task_id": task_id, "channel_id": channel_id})),
     )
+
+# unhandled listener errors ----------------------------------------------------------------
+#
+# Every handler acks first, so an exception after that (a Slack API error from views_open,
+# users.list, chat_postEphemeral, a DB error, ...) used to end the request with no reply
+# at all — the user just saw nothing happen. Bolt routes any exception a listener raises
+# to this one global handler, which logs it and tells the user something went wrong.
+
+def slack_error_code(error):
+    """The Slack error code of a SlackApiError ('ratelimited', 'channel_not_found', ...),
+    or the exception's class name for anything else."""
+    if isinstance(error, SlackApiError) and error.response is not None:
+        return error.response.get("error") or "slack_api_error"
+    return type(error).__name__
+
+
+@app.error
+def handle_listener_error(error, body, respond, client):
+    body = body or {}
+    logger.error(
+        "Unhandled error in %s handler (%s)",
+        body.get("command") or body.get("type") or "unknown",
+        slack_error_code(error),
+        exc_info=error,
+    )
+    text = (
+        f"Sorry — something went wrong handling that (`{slack_error_code(error)}`). "
+        "It has been logged. Try again, and tell an admin if it keeps happening."
+    )
+    try:
+        if body.get("command") and respond is not None:
+            # slash command: respond() goes through its response_url and works in any
+            # channel, the bot's or not
+            respond(text)
+            return
+        user_id = (body.get("user") or {}).get("id") or body.get("user_id")
+        if not user_id:
+            return
+        channel_id = (body.get("channel") or {}).get("id")
+        if channel_id is None and body.get("view"):
+            try:
+                channel_id = json.loads(body["view"].get("private_metadata") or "{}").get("channel_id")
+            except (ValueError, AttributeError):
+                channel_id = None
+        notify_user(client, channel_id, user_id, text)
+    except Exception:
+        logger.exception("Failed to tell the user about an unhandled error")
 
 # hourly reminders ---------------------------------------------------------------------------
 
