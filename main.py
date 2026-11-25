@@ -16,7 +16,7 @@ from slack_sdk.http_retry.builtin_handlers import RateLimitErrorRetryHandler
 from apscheduler.schedulers.background import BackgroundScheduler
 
 # Bumped once per release; see CHANGELOG.md for what each version changed.
-__version__ = "1.0.10"
+__version__ = "1.0.11"
 
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger("task-bot")
@@ -250,7 +250,26 @@ def parse_edit_command(text):
     return int(head.group("task_id")), fields
 
 
-_user_cache = {"by_username": {}, "fetched_at": None}
+# Plain-@username lookups. by_username maps a lowercased handle / display name / real
+# name to the SET of member ids using it, because those names aren't unique: two people
+# can share a display name, and last-one-wins would silently pick the wrong person.
+_user_cache = {"by_username": {}, "fetched_at": None}  # fetched_at: time.monotonic()
+
+# A cache miss triggers a refresh (new member, renamed handle) — but users.list is
+# Tier 2 (~20 calls/min) and pages through the whole workspace, so don't refresh again
+# on a miss within this many seconds of the last refresh. Otherwise a few typos in a
+# row could rate-limit it for everyone.
+USER_CACHE_MIN_REFRESH_SECONDS = 60
+
+
+class AmbiguousUsername(Exception):
+    """A plain @username matches more than one active member."""
+
+    def __init__(self, username, user_ids):
+        super().__init__(f"@{username} matches {len(user_ids)} members")
+        self.username = username
+        self.user_ids = sorted(user_ids)
+
 
 _bot_identity = {"user_id": None}
 
@@ -264,11 +283,15 @@ def get_bot_user_id():
 
 
 def _refresh_user_cache():
-    by_username = {}
+    by_username = defaultdict(set)
     cursor = None
     while True:
         resp = app.client.users_list(cursor=cursor, limit=200)
         for member in resp.get("members", []):
+            # deactivated accounts and bots can't be assignees, and a deactivated
+            # account sharing a name with an active one must not shadow (or tie with) it
+            if member.get("deleted") or member.get("is_bot") or member.get("id") == "USLACKBOT":
+                continue
             profile = member.get("profile", {})
             candidates = {
                 member.get("name"),
@@ -278,28 +301,65 @@ def _refresh_user_cache():
                 profile.get("real_name_normalized"),
             }
             for name in candidates:
-                if name:
-                    by_username[name.strip().lower()] = member["id"]
+                if name and name.strip():
+                    by_username[name.strip().lower()].add(member["id"])
         cursor = resp.get("response_metadata", {}).get("next_cursor")
         if not cursor:
             break
-    _user_cache["by_username"] = by_username
-    _user_cache["fetched_at"] = datetime.now()
+    _user_cache["by_username"] = dict(by_username)
+    _user_cache["fetched_at"] = time.monotonic()
 
 
-def resolve_username(username, force_refresh=False):
-    """Look up a Slack user ID from a plain @username. Refreshes cache on miss."""
+def resolve_username(username):
+    """Look up a Slack user ID from a plain @username. Returns None if nobody matches,
+    raises AmbiguousUsername if several members do, and raises SlackApiError if
+    users.list fails. Refreshes the cache on a miss, at most once per
+    USER_CACHE_MIN_REFRESH_SECONDS."""
     key = username.strip().lstrip("@").lower()
 
-    if not _user_cache["by_username"] or force_refresh:
+    refreshed = False
+    if _user_cache["fetched_at"] is None:
         _refresh_user_cache()
+        refreshed = True
 
-    user_id = _user_cache["by_username"].get(key)
+    user_ids = _user_cache["by_username"].get(key)
+    if not user_ids and not refreshed:
+        # Cache may be stale (new member, renamed handle) — refresh once and retry,
+        # unless it was refreshed moments ago (then a miss is just a typo).
+        if time.monotonic() - _user_cache["fetched_at"] >= USER_CACHE_MIN_REFRESH_SECONDS:
+            _refresh_user_cache()
+            user_ids = _user_cache["by_username"].get(key)
+
+    if not user_ids:
+        return None
+    if len(user_ids) > 1:
+        raise AmbiguousUsername(key, user_ids)
+    return next(iter(user_ids))
+
+
+def resolve_username_or_reply(username, respond):
+    """resolve_username() for a slash command: returns the user id, or replies with
+    why it couldn't (not found / ambiguous / Slack error) and returns None."""
+    try:
+        user_id = resolve_username(username)
+    except AmbiguousUsername as e:
+        respond(
+            f"`@{username}` matches more than one member "
+            f"({', '.join(f'<@{uid}>' for uid in e.user_ids)}). "
+            "Select the right person from the mention dropdown instead of typing the name."
+        )
+        return None
+    except SlackApiError as e:
+        error_code = e.response.get("error") if e.response else str(e)
+        logger.exception("users_list failed while resolving @%s", username)
+        respond(f"Slack API error looking up `@{username}`: `{error_code}`")
+        return None
     if user_id is None:
-        # Cache may be stale (new member, renamed handle) — refresh once and retry.
-        _refresh_user_cache()
-        user_id = _user_cache["by_username"].get(key)
-
+        respond(
+            f"Couldn't find a Slack member matching `@{username}`. "
+            "Double check the spelling, or try selecting them from the "
+            "mention dropdown again."
+        )
     return user_id
 
 # DB ---------------------------------------------------------------------------
@@ -741,14 +801,8 @@ def handle_task(ack, respond, command, client):
     if mention_match.group("user_id"):
         assignee_id = mention_match.group("user_id")
     else:
-        username = mention_match.group("username")
-        assignee_id = resolve_username(username)
+        assignee_id = resolve_username_or_reply(mention_match.group("username"), respond)
         if assignee_id is None:
-            respond(
-                f"Couldn't find a Slack member matching `@{username}`. "
-                "Double check the spelling, or try selecting them from the "
-                "mention dropdown again."
-            )
             return
 
     description = rest_match.group("description").strip()
@@ -825,14 +879,8 @@ def handle_register(ack, respond, command):
     if person_match.group("user_id"):
         assignee_id = person_match.group("user_id")
     elif person_match.group("username"):
-        username = person_match.group("username")
-        assignee_id = resolve_username(username)
+        assignee_id = resolve_username_or_reply(person_match.group("username"), respond)
         if assignee_id is None:
-            respond(
-                f"Couldn't find a Slack member matching `@{username}`. "
-                "Double check the spelling, or try selecting them from the "
-                "mention dropdown again."
-            )
             return
     else:
         email = person_match.group("email")
@@ -934,14 +982,8 @@ def handle_unregister(ack, respond, command):
         if mention_match.group("user_id"):
             assignee_id = mention_match.group("user_id")
         else:
-            username = mention_match.group("username")
-            assignee_id = resolve_username(username)
+            assignee_id = resolve_username_or_reply(mention_match.group("username"), respond)
             if assignee_id is None:
-                respond(
-                    f"Couldn't find a Slack member matching `@{username}`. "
-                    "Double check the spelling, or try selecting them from the "
-                    "mention dropdown again."
-                )
                 return
     elif EMAIL_RE.match(text):
         try:

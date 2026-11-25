@@ -8,6 +8,24 @@ bot logs it at startup (`TaskBot vX.Y.Z starting`). Each version has a matching 
 Every version deploys the usual way (pull, then `pm2 restart taskbot`) unless its entry says
 otherwise. Versions with extra deploy steps also have an entry in `HANDOFF.md`.
 
+## 1.0.11
+
+- **R4: a plain `@username` can no longer silently resolve to the wrong person.**
+  - The member cache now maps each name to the set of member ids using it. If several
+    active members share a name, `/addtask`, `/register` and `/unregister` list the
+    candidates and ask for a dropdown mention instead of picking whoever came last in
+    `users.list`.
+  - Deactivated users, bots and Slackbot are left out of the cache, so a deactivated
+    account can't shadow an active one with the same name.
+  - Errors from `users.list` now get a reply instead of failing silently.
+- **E3: fewer `users.list` calls.** A cold-cache miss used to page through the workspace
+  twice. It now pages once. After that, a miss refreshes the cache at most once every 60
+  seconds (`USER_CACHE_MIN_REFRESH_SECONDS`), so a run of typos can't rate-limit this Tier 2
+  method.
+- The three copies of the "couldn't find member" reply are now one helper,
+  `resolve_username_or_reply()`. Removed the unused `force_refresh` parameter.
+- Added `tests/test_username_resolution.py`.
+
 ## 1.0.10
 
 - **R2: a late scheduled run is no longer silently dropped.** APScheduler 3.x lets a job

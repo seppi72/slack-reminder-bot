@@ -79,7 +79,9 @@ Creates a task assigned to `@person`, due on the given date (Eastern Time).
   start immediately.
 - The person can be a real `@mention` (selected from Slack's dropdown, a linked
   mention, or a plain `@username`) — plain usernames are resolved against a
-  cached member list that auto-refreshes on a cache miss.
+  cached member list that auto-refreshes on a cache miss. If several people share
+  the typed name, the bot asks you to pick from the mention dropdown instead of
+  guessing.
 
 Examples:
 ```

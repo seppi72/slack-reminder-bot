@@ -67,7 +67,11 @@ structured input — `MENTION_RE`/`REST_RE` for `/addtask`, `REGISTER_RE`/`PERSO
 `/register`, etc. A person reference can be a real Slack mention, a plain `@username`, or an
 email; plain usernames are resolved via `resolve_username()` against `_user_cache`, an
 in-memory cache of the workspace's member list that lazily refreshes on first use and on cache
-misses (new members, renamed handles).
+misses (new members, renamed handles), but at most once per `USER_CACHE_MIN_REFRESH_SECONDS`
+(`users.list` is Tier 2). Each name maps to a *set* of ids, and deactivated users and bots are
+skipped. A name shared by several active members raises `AmbiguousUsername` rather than picking
+one. Handlers call `resolve_username_or_reply()`, which turns not-found, ambiguous and Slack
+errors into a reply.
 
 **Task editing** (`/edit <task_id> field:value [field:value ...]`): editable fields are
 `description`, `due`, `priority`, `remind_from`; no permission check (anyone can edit any task,
