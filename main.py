@@ -15,7 +15,7 @@ from slack_sdk.errors import SlackApiError
 from apscheduler.schedulers.background import BackgroundScheduler
 
 # Bumped once per release; see CHANGELOG.md for what each version changed.
-__version__ = "1.0.5"
+__version__ = "1.0.6"
 
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger("task-bot")
@@ -233,6 +233,16 @@ def parse_edit_command(text):
 
 
 _user_cache = {"by_username": {}, "fetched_at": None}
+
+_bot_identity = {"user_id": None}
+
+
+def get_bot_user_id():
+    """TaskBot's own Slack user id (from auth.test), fetched once and cached — it never
+    changes for the life of the token. Raises SlackApiError if auth.test fails."""
+    if _bot_identity["user_id"] is None:
+        _bot_identity["user_id"] = app.client.auth_test()["user_id"]
+    return _bot_identity["user_id"]
 
 
 def _refresh_user_cache():
@@ -996,8 +1006,8 @@ def handle_freechannel(ack, respond, command):
 
     if not name:
         respond(
-            "Usage: `/freechannel channel-name` — finds a channel by exact name "
-            "(active or archived) that TaskBot belongs to, and renames it out of "
+            "Usage: `/freechannel channel-name` — finds a private channel by exact name "
+            "(active or archived) that TaskBot itself created, and renames it out of "
             "the way so you can `/register` under that name again. Use this for "
             "orphaned channels that are no longer in the registrations table "
             "(e.g. after a rename/archive failed, or before the auto-rename fix "
@@ -1009,12 +1019,19 @@ def handle_freechannel(ack, respond, command):
         respond(f"`{name}` isn't a valid channel name to search for.")
         return
 
+    # Only private channels TaskBot itself created are candidates: /register has only
+    # ever created private channels (conversations.create is_private=True), and the
+    # creator check stops this command from renaming some unrelated channel the bot
+    # merely happens to be a member of. users.conversations lists just the bot's own
+    # channels (archived included), instead of paging through every channel in the
+    # workspace the way conversations.list does.
     channel = None
     cursor = None
     try:
+        bot_user_id = get_bot_user_id()
         while True:
-            list_resp = app.client.conversations_list(
-                types="private_channel,public_channel",
+            list_resp = app.client.users_conversations(
+                types="private_channel",
                 exclude_archived=False,
                 limit=200,
                 cursor=cursor,
@@ -1030,7 +1047,7 @@ def handle_freechannel(ack, respond, command):
                 break
     except SlackApiError as e:
         error_code = e.response.get("error") if e.response else str(e)
-        logger.exception("conversations_list failed while searching for %s", name)
+        logger.exception("users_conversations failed while searching for %s", name)
         respond(
             f"Slack API error searching for `{name}`: `{error_code}`. "
             "This command needs `channels:read` and `groups:read` bot scopes — "
@@ -1040,8 +1057,16 @@ def handle_freechannel(ack, respond, command):
 
     if channel is None:
         respond(
-            f"Couldn't find a channel named `{name}` that TaskBot is a member of "
+            f"Couldn't find a private channel named `{name}` that TaskBot is a member of "
             "(checked both active and archived channels)."
+        )
+        return
+
+    if channel.get("creator") != bot_user_id:
+        respond(
+            f"<#{channel['id']}> (`{name}`) wasn't created by TaskBot, so `/freechannel` "
+            "won't rename it. A workspace admin can rename it by hand if that's really "
+            "what you want."
         )
         return
 

@@ -8,6 +8,22 @@ bot logs it at startup (`TaskBot vX.Y.Z starting`). Each version has a matching 
 Every version deploys the usual way (pull, then `pm2 restart taskbot`) unless its entry says
 otherwise. Versions with extra deploy steps also have an entry in `HANDOFF.md`.
 
+## 1.0.6
+
+- **S2 (non-decision half): `/freechannel` only touches channels TaskBot created.** It used
+  to search public and private channels and rename any exact name match the bot was a
+  member of, including channels TaskBot never made. It now searches private channels only,
+  because `/register` has always created private ones. It also refuses any channel whose
+  `creator` isn't the bot. The bot's user id comes from `auth.test` once and is cached
+  (`get_bot_user_id()`).
+- **E2: `/freechannel` no longer pages through the whole workspace.** It searches with
+  `users.conversations`, which lists only the bot's own channels (archived ones included,
+  Tier 3), instead of `conversations.list` (Tier 2). It needs no new scopes: `groups:read`
+  covers private channels.
+- Still open, waiting on an owner decision: who may run `/register`, `/unregister` and
+  `/freechannel` (S2, first half).
+- Added `tests/test_freechannel.py`.
+
 ## 1.0.5
 
 - **B4: one malformed task row can no longer stop reminders for everyone.** The hourly job

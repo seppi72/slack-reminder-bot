@@ -171,6 +171,10 @@ name stays reserved and blocks reuse. This command finds that channel (active
 or archived, exact name match), unarchives it if needed, renames it to free the
 name up, and re-archives it.
 
+It only touches **private channels that TaskBot itself created**, which is every
+channel `/register` makes. It refuses any other channel, even one the bot is a member
+of, so it can't rename an unrelated channel by accident.
+
 ## Reminders
 
 ### Hourly job
