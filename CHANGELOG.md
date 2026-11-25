@@ -8,6 +8,15 @@ bot logs it at startup (`TaskBot vX.Y.Z starting`). Each version has a matching 
 Every version deploys the usual way (pull, then `pm2 restart taskbot`) unless its entry says
 otherwise. Versions with extra deploy steps also have an entry in `HANDOFF.md`.
 
+## 1.0.2
+
+- **B1: the edit modal now shows its "remind date" error inline.** When a submitted edit had
+  `remind_from` after `due`, the handler named the error block `remind_from_block`. The
+  modal's block is actually `remind_block`, so Slack rejected the error response and the user
+  saw a generic failure. A new `EDIT_FIELD_BLOCKS` map gives every editable field its real
+  block id.
+- Added `tests/test_step3_modals.py`, which covers edit-modal submission.
+
 ## 1.0.1
 
 - **B6: test suite is green again.** Two cases in

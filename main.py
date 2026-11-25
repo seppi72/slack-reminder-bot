@@ -15,7 +15,7 @@ from slack_sdk.errors import SlackApiError
 from apscheduler.schedulers.background import BackgroundScheduler
 
 # Bumped once per release; see CHANGELOG.md for what each version changed.
-__version__ = "1.0.1"
+__version__ = "1.0.2"
 
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger("task-bot")
@@ -524,6 +524,18 @@ def get_tasks_for_weekly_report(week_start_iso):
 # validate_edit_fields/apply_edit functions the typed command uses, so there is exactly one
 # rulebook for what's valid. Requires "Interactivity & Shortcuts" to be turned on for the app
 # at api.slack.com/apps (no Request URL needed under Socket Mode) — no new OAuth scopes.
+
+# /edit field name -> the edit modal's input block_id, so a validate_edit_fields() error
+# can be shown inline under the right field. Slack rejects an `errors` response naming a
+# block_id the view doesn't have, so these must match build_edit_modal() exactly — note
+# remind_from's block is `remind_block`, not `remind_from_block`.
+EDIT_FIELD_BLOCKS = {
+    "description": "description_block",
+    "due": "due_block",
+    "priority": "priority_block",
+    "remind_from": "remind_block",
+}
+
 
 def build_addtask_modal(private_metadata):
     return {
@@ -1229,8 +1241,7 @@ def handle_edit_submission(ack, body, view, client):
 
     validated, error_field, error_message = validate_edit_fields(task, raw_fields)
     if error_message:
-        block_id = f"{error_field}_block" if error_field in EDIT_FIELD_COLUMNS else "due_block"
-        ack(response_action="errors", errors={block_id: error_message})
+        ack(response_action="errors", errors={EDIT_FIELD_BLOCKS[error_field]: error_message})
         return
 
     ack()
