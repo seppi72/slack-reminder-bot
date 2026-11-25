@@ -8,6 +8,14 @@ bot logs it at startup (`TaskBot vX.Y.Z starting`). Each version has a matching 
 Every version deploys the usual way (pull, then `pm2 restart taskbot`) unless its entry says
 otherwise. Versions with extra deploy steps also have an entry in `HANDOFF.md`.
 
+## 1.0.8
+
+- **H2: `.gitignore` covers the database.** `tasks.db`, which holds every task and
+  registration, wasn't ignored, so a `git add -A` after a local run would have committed it.
+  The ignore list now has `tasks.db` and its `-journal`, `-wal` and `-shm` side files.
+- Replaced the `.claude.md` entry, which matched no file. It now ignores per-machine Claude
+  Code state: `.claude/settings.local.json` and `.claude/worktrees/`.
+
 ## 1.0.7
 
 - **H1: dependencies are pinned.** `requirements.txt` now lists `slack_bolt==1.30.0`,

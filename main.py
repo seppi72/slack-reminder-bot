@@ -15,7 +15,7 @@ from slack_sdk.errors import SlackApiError
 from apscheduler.schedulers.background import BackgroundScheduler
 
 # Bumped once per release; see CHANGELOG.md for what each version changed.
-__version__ = "1.0.7"
+__version__ = "1.0.8"
 
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger("task-bot")
