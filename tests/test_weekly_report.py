@@ -14,7 +14,8 @@ import os
 import sys
 import tempfile
 import unittest
-from datetime import date, datetime, timedelta
+import sqlite3
+from datetime import datetime, timedelta
 from unittest import mock
 from zoneinfo import ZoneInfo
 
@@ -29,7 +30,7 @@ main = load_main()
 EST_TZ = ZoneInfo("America/New_York")
 # Friday 2026-08-14, 18:00 ET — when the weekly job fires.
 FRIDAY_6PM = datetime(2026, 8, 14, 18, 0, 0, tzinfo=EST_TZ)
-WEEK_START = date(2026, 8, 10)
+WINDOW_START = FRIDAY_6PM - timedelta(days=7)
 TODAY = FRIDAY_6PM.date()
 
 SLACK_SECTION_LIMIT = 3000
@@ -69,7 +70,7 @@ class BlockLimitAssertions(unittest.TestCase):
 
 class WeeklyReportSizeTests(BlockLimitAssertions):
     def build(self, tasks):
-        return main.build_weekly_report_messages(tasks, WEEK_START, TODAY)
+        return main.build_weekly_report_messages(tasks, WINDOW_START, TODAY)
 
     def test_no_tasks(self):
         messages = self.build([])
@@ -172,6 +173,61 @@ class SendWeeklyReportsTests(unittest.TestCase):
         main.send_weekly_reports()
 
         self.assertEqual(self.post.call_count, 1)
+
+
+class ReportWindowTests(SendWeeklyReportsTests):
+    """The "completed" section covers everything since the previous report (last
+    Friday 6pm), so nothing completed over a weekend falls between two reports."""
+
+    def complete_at(self, description, when):
+        task_id = main.add_task(description, ALICE, "2026-08-30", "MEDIUM", CREATOR)
+        conn = sqlite3.connect(self.db_path)
+        try:
+            conn.execute(
+                "UPDATE tasks SET status = 'done', completed_at = ? WHERE task_id = ?",
+                (when.isoformat(), task_id),
+            )
+            conn.commit()
+        finally:
+            conn.close()
+
+    def report_text(self):
+        main.send_weekly_reports()
+        return "\n".join(
+            b["text"]["text"] for c in self.post.call_args_list for b in c.kwargs["blocks"]
+        )
+
+    def test_task_completed_last_saturday_is_in_this_report(self):
+        self.complete_at("weekend-task", datetime(2026, 8, 8, 12, 0, tzinfo=EST_TZ))
+        self.assertIn("weekend-task", self.report_text())
+
+    def test_task_completed_last_friday_evening_after_the_report_is_included(self):
+        self.complete_at("friday-evening", datetime(2026, 8, 7, 18, 30, tzinfo=EST_TZ))
+        self.assertIn("friday-evening", self.report_text())
+
+    def test_task_completed_before_last_reports_cutoff_is_excluded(self):
+        self.complete_at("already-reported", datetime(2026, 8, 7, 17, 59, tzinfo=EST_TZ))
+        self.assertNotIn("already-reported", self.report_text())
+
+    def test_task_completed_this_week_is_included(self):
+        self.complete_at("weekday-task", datetime(2026, 8, 12, 9, 0, tzinfo=EST_TZ))
+        self.assertIn("weekday-task", self.report_text())
+
+    def test_title_shows_the_window(self):
+        text = self.report_text()
+        self.assertIn("Aug 07, 6pm to Aug 14", text)
+
+    def test_window_keeps_6pm_across_a_dst_switch(self):
+        # DST ended Sunday 2026-11-01. Report Friday Nov 6 6pm EST -> window starts
+        # Friday Oct 30 6pm EDT; a task done Oct 30 at 17:59 EDT is excluded.
+        nov6 = datetime(2026, 11, 6, 18, 0, tzinfo=EST_TZ)
+        with mock.patch.object(main, "now_est", return_value=nov6):
+            self.complete_at("before-cutoff", datetime(2026, 10, 30, 17, 59, tzinfo=EST_TZ))
+            self.complete_at("after-cutoff", datetime(2026, 10, 30, 18, 1, tzinfo=EST_TZ))
+            text = self.report_text()
+        self.assertIn("after-cutoff", text)
+        self.assertNotIn("before-cutoff", text)
+        self.assertIn("Oct 30, 6pm to Nov 06", text)
 
 
 if __name__ == "__main__":

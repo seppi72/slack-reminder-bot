@@ -15,7 +15,7 @@ from slack_sdk.errors import SlackApiError
 from apscheduler.schedulers.background import BackgroundScheduler
 
 # Bumped once per release; see CHANGELOG.md for what each version changed.
-__version__ = "1.0.3"
+__version__ = "1.0.4"
 
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger("task-bot")
@@ -516,15 +516,20 @@ def mark_reminded(task_ids, when_iso):
     conn.close()
 
 
-def get_tasks_for_weekly_report(week_start_iso):
+def get_tasks_for_weekly_report(window_start_iso):
     """Every task relevant to this week's report: still-open tasks (regardless of when
-    created) plus tasks completed since week_start_iso."""
+    created) plus tasks completed since window_start_iso.
+
+    completed_at and window_start_iso are both Eastern-Time ISO strings, compared as
+    plain strings. That is only correct while the two share a UTC offset, which holds at
+    the boundary: the window starts on a Friday evening, and DST only ever switches
+    early on a Sunday."""
     conn = get_conn()
     rows = conn.execute(
         "SELECT * FROM tasks WHERE status = 'open' "
         "OR (status = 'done' AND completed_at >= ?) "
         "ORDER BY assignee_id, due_date ASC",
-        (week_start_iso,),
+        (window_start_iso,),
     ).fetchall()
     conn.close()
     return rows
@@ -1501,7 +1506,15 @@ def send_hourly_reminders():
 
 # weekly report ---------------------------------------------------------------------------
 
-def build_weekly_report_sections(assignee_tasks, week_start_date, today_date):
+def format_report_time(dt):
+    """'Aug 07, 6pm' (or 'Aug 07, 6:30pm' off the hour) — no zero-padded hour, and no
+    platform-specific strftime flags like %-I."""
+    hour = dt.strftime("%I").lstrip("0")
+    minutes = f":{dt.minute:02d}" if dt.minute else ""
+    return f"{dt.strftime('%b %d')}, {hour}{minutes}{dt.strftime('%p').lower()}"
+
+
+def build_weekly_report_sections(assignee_tasks, window_start, today_date):
     """The report as a list of sections, each a list of mrkdwn lines: the title, then
     completed / backlog / to-do, each led by its heading. Deliberately no <@user>
     mentions — this posts into the person's own private channel, so there's nothing to
@@ -1512,7 +1525,7 @@ def build_weekly_report_sections(assignee_tasks, week_start_date, today_date):
     todo = [t for t in open_tasks if effective_priority(t, today_date) != "BACKLOG"]
 
     title = [
-        f"*Weekly Report — {week_start_date.strftime('%b %d')} to {today_date.strftime('%b %d')}*"
+        f"*Weekly Report — {format_report_time(window_start)} to {today_date.strftime('%b %d')}*"
     ]
 
     completed = [f"✅ *Completed this week ({len(done)})*"]
@@ -1563,11 +1576,11 @@ def sections_to_blocks(sections, budget=SECTION_TEXT_BUDGET):
     ]
 
 
-def build_weekly_report_messages(assignee_tasks, week_start_date, today_date):
+def build_weekly_report_messages(assignee_tasks, window_start, today_date):
     """The report as a list of messages (each a list of blocks), split so no message
     exceeds Slack's 50-block limit. Almost always exactly one message."""
     blocks = sections_to_blocks(
-        build_weekly_report_sections(assignee_tasks, week_start_date, today_date)
+        build_weekly_report_sections(assignee_tasks, window_start, today_date)
     )
     return [
         blocks[i:i + MAX_BLOCKS_PER_MESSAGE]
@@ -1577,10 +1590,14 @@ def build_weekly_report_messages(assignee_tasks, week_start_date, today_date):
 
 def send_weekly_reports():
     now = now_est()
-    week_start = now.replace(hour=0, minute=0, second=0, microsecond=0) - timedelta(days=now.weekday())
-    week_start_iso = week_start.isoformat()
+    # The window is "since the previous report" — exactly one week back, i.e. last
+    # Friday at 6pm — not "since Monday". A Monday start left anything completed between
+    # Friday 6pm and Sunday night out of every report. Subtracting a timedelta from a
+    # zoneinfo-aware datetime keeps the wall-clock time (18:00), so this stays correct
+    # across a DST switch inside the week.
+    window_start = now.replace(second=0, microsecond=0) - timedelta(days=7)
 
-    tasks = get_tasks_for_weekly_report(week_start_iso)
+    tasks = get_tasks_for_weekly_report(window_start.isoformat())
     grouped = defaultdict(list)
     for t in tasks:
         grouped[t["assignee_id"]].append(t)
@@ -1595,7 +1612,7 @@ def send_weekly_reports():
     for reg in registrations:
         assignee_id = reg["assignee_id"]
         assignee_tasks = grouped.get(assignee_id, [])
-        messages = build_weekly_report_messages(assignee_tasks, week_start.date(), now.date())
+        messages = build_weekly_report_messages(assignee_tasks, window_start, now.date())
 
         try:
             for index, blocks in enumerate(messages):

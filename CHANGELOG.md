@@ -8,6 +8,16 @@ bot logs it at startup (`TaskBot vX.Y.Z starting`). Each version has a matching 
 Every version deploys the usual way (pull, then `pm2 restart taskbot`) unless its entry says
 otherwise. Versions with extra deploy steps also have an entry in `HANDOFF.md`.
 
+## 1.0.4
+
+- **B3: weekend completions now appear in a weekly report.** "Completed this week" used to
+  start at Monday 00:00, but the report posts Friday at 18:00. Anything completed between
+  Friday 18:00 and Sunday night fell between two reports and never showed up. The window is
+  now "since the previous report": the last 7 days, starting last Friday at 6pm. It keeps
+  6pm across DST switches.
+- The report title shows the window, for example `Weekly Report — Aug 07, 6pm to Aug 14`.
+- `readme.md` and `CLAUDE.md` describe the new window.
+
 ## 1.0.3
 
 - **B2: the weekly report no longer fails for people with many tasks.** The whole report used

@@ -240,7 +240,8 @@ otherwise.
 Fires every Friday at 6pm ET. Each registered person gets one message in their
 own channel with three sections:
 
-- ✅ **Completed this week** — tasks marked done since Monday.
+- ✅ **Completed this week** — tasks marked done since the previous report
+  (last Friday at 6pm), so nothing finished over the weekend is missed.
 - ⏳ **Backlog / overdue** — still open, past their due date.
 - 📌 **To do** — still open, not yet due (includes tasks whose deferred
   `remind:` date hasn't arrived yet).
