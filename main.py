@@ -12,10 +12,11 @@ from zoneinfo import ZoneInfo
 from slack_bolt import App
 from slack_bolt.adapter.socket_mode import SocketModeHandler
 from slack_sdk.errors import SlackApiError
+from slack_sdk.http_retry.builtin_handlers import RateLimitErrorRetryHandler
 from apscheduler.schedulers.background import BackgroundScheduler
 
 # Bumped once per release; see CHANGELOG.md for what each version changed.
-__version__ = "1.0.8"
+__version__ = "1.0.9"
 
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger("task-bot")
@@ -65,6 +66,23 @@ SLACK_BOT_TOKEN = os.environ["SLACK_BOT_TOKEN"]
 SLACK_APP_TOKEN = os.environ["SLACK_APP_TOKEN"]
 
 app = App(token=SLACK_BOT_TOKEN)
+
+# How many times one Web API call is retried after an HTTP 429, honouring Slack's
+# Retry-After header each time.
+RATE_LIMIT_MAX_RETRIES = 2
+
+
+def configure_client(client):
+    """slack_sdk's default retry handlers only cover connection errors, so a 429 used to
+    fail the call outright — a HIGH reminder then waited a whole hour for the next run.
+    Add a rate-limit retry, once (safe to call again)."""
+    if not any(isinstance(h, RateLimitErrorRetryHandler) for h in client.retry_handlers):
+        client.retry_handlers.append(
+            RateLimitErrorRetryHandler(max_retry_count=RATE_LIMIT_MAX_RETRIES)
+        )
+
+
+configure_client(app.client)
 
 # priority ---------------------------------------------------------------------------
 

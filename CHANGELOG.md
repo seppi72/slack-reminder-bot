@@ -8,6 +8,16 @@ bot logs it at startup (`TaskBot vX.Y.Z starting`). Each version has a matching 
 Every version deploys the usual way (pull, then `pm2 restart taskbot`) unless its entry says
 otherwise. Versions with extra deploy steps also have an entry in `HANDOFF.md`.
 
+## 1.0.9
+
+- **R1: Slack rate limits are retried.** By default `slack_sdk` retries only connection
+  errors. An HTTP 429 failed the call outright, and a HIGH reminder then waited an hour for
+  the next run. `configure_client()` adds a `RateLimitErrorRetryHandler` (2 retries, honouring
+  Slack's `Retry-After`) to the app's client at startup. This matters most on Fridays at
+  18:00, when the hourly reminders and the weekly reports post to the same channels at the
+  same time.
+- Added `tests/test_slack_client.py`.
+
 ## 1.0.8
 
 - **H2: `.gitignore` covers the database.** `tasks.db`, which holds every task and
