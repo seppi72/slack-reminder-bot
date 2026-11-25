@@ -203,5 +203,58 @@ class EditModalConfirmationTests(EditModalSubmissionTests):
         self.assertEqual(self.client.chat_postMessage.call_args.kwargs["channel"], EDITOR)
 
 
+class DoneIdempotencyTests(ModalTestBase):
+    """Two concurrent Done clicks (or /done calls) can both pass the status check; only
+    the one that wins mark_done()'s atomic UPDATE may confirm and notify."""
+
+    def click_done(self, task_id, actor=ALICE):
+        self.handler("action", "mark_done_btn")(mock.Mock(), {
+            "actions": [{"value": str(task_id)}], "user": {"id": actor},
+            "channel": {"id": CHANNEL}, "message": {"ts": "111.222"},
+        }, self.client)
+
+    def test_done_button_marks_done_updates_message_and_notifies_creator(self):
+        task_id = self.seed_task()
+
+        self.click_done(task_id)
+
+        self.assertEqual(self.row(task_id)["status"], "done")
+        self.client.chat_update.assert_called_once()
+        self.assertEqual(self.client.chat_update.call_args.kwargs["ts"], "111.222")
+        dm_targets = [c.kwargs["channel"] for c in self.client.chat_postMessage.call_args_list]
+        self.assertEqual(dm_targets, [CREATOR])
+
+    def test_losing_the_race_sends_no_second_round_of_notifications(self):
+        task_id = self.seed_task()
+        # simulate the other click winning between our status check and our UPDATE
+        with mock.patch.object(main, "mark_done", return_value=False):
+            self.click_done(task_id)
+
+        self.client.chat_update.assert_not_called()
+        self.client.chat_postMessage.assert_not_called()
+        self.assertIn("already marked done", self.client.chat_postEphemeral.call_args.kwargs["text"])
+
+    def test_second_click_after_done_is_a_no_op(self):
+        task_id = self.seed_task()
+        self.click_done(task_id)
+        self.client.reset_mock()
+
+        self.click_done(task_id)
+
+        self.client.chat_update.assert_not_called()
+        self.client.chat_postMessage.assert_not_called()
+
+    def test_slash_done_losing_the_race_does_not_notify(self):
+        task_id = self.seed_task()
+        respond = mock.Mock()
+        with mock.patch.object(main, "mark_done", return_value=False):
+            self.handler("command", "/done")(
+                mock.Mock(), respond, {"text": str(task_id), "user_id": "U_OTHER"}, self.client
+            )
+
+        self.client.chat_postMessage.assert_not_called()
+        self.assertIn("already marked done", respond.call_args.args[0])
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -8,6 +8,16 @@ bot logs it at startup (`TaskBot vX.Y.Z starting`). Each version has a matching 
 Every version deploys the usual way (pull, then `pm2 restart taskbot`) unless its entry says
 otherwise. Versions with extra deploy steps also have an entry in `HANDOFF.md`.
 
+## 1.0.15
+
+- **R3: double-tapping Done no longer sends duplicate notifications.** The Done button and
+  `/done` checked the status, then ignored `mark_done()`'s result. Two concurrent clicks
+  (Bolt runs actions in a thread pool) could both pass the check and both send "marked
+  done" DMs. Now only the call that wins `mark_done()`'s atomic
+  `UPDATE … AND status = 'open'` confirms and notifies. The other replies "already marked
+  done". The button's ephemeral replies go through `notify_user()`.
+- Added Done-button and `/done` race tests to `tests/test_step3_modals.py`.
+
 ## 1.0.14
 
 - **S1: descriptions can no longer ping a whole channel, and are stored in one encoding.**

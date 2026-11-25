@@ -16,7 +16,7 @@ from slack_sdk.http_retry.builtin_handlers import RateLimitErrorRetryHandler
 from apscheduler.schedulers.background import BackgroundScheduler
 
 # Bumped once per release; see CHANGELOG.md for what each version changed.
-__version__ = "1.0.14"
+__version__ = "1.0.15"
 
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger("task-bot")
@@ -1330,11 +1330,12 @@ def handle_done(ack, respond, command, client):
         respond(f"No task #{task_id} found.")
         return
 
-    if task["status"] == "done":
+    # mark_done()'s `AND status = 'open'` is the atomic guard: the check above only gives
+    # the friendlier message, and two concurrent /done calls can both pass it. Whoever
+    # loses the UPDATE must not confirm or notify a second time.
+    if task["status"] == "done" or not mark_done(task_id):
         respond(f"Task #{task_id} is already marked done.")
         return
-
-    mark_done(task_id)
 
     respond(f'Task #{task_id} ("{format_description(task["description"])}") marked done.')
     notify_done(client, task, command["user_id"])
@@ -1503,11 +1504,12 @@ def handle_mark_done_action(ack, body, client):
         client.chat_postEphemeral(channel=channel_id, user=actor_id, text=f"No task #{task_id} found.")
         return
 
-    if task["status"] == "done":
-        client.chat_postEphemeral(channel=channel_id, user=actor_id, text=f"Task #{task_id} is already marked done.")
+    # A double-tap (common on mobile) runs this handler twice concurrently; both calls
+    # can pass the status check, but only one wins mark_done()'s atomic UPDATE. The loser
+    # stops here instead of sending a second round of "marked done" DMs.
+    if task["status"] == "done" or not mark_done(task_id):
+        notify_user(client, channel_id, actor_id, f"Task #{task_id} is already marked done.")
         return
-
-    mark_done(task_id)
 
     # Replace the reminder message in place with a static, button-free confirmation so
     # the action can't be repeated and finished tasks don't leave live buttons behind.
