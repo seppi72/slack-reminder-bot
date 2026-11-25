@@ -8,6 +8,15 @@ bot logs it at startup (`TaskBot vX.Y.Z starting`). Each version has a matching 
 Every version deploys the usual way (pull, then `pm2 restart taskbot`) unless its entry says
 otherwise. Versions with extra deploy steps also have an entry in `HANDOFF.md`.
 
+## 1.0.17
+
+- **R6: odd task ids get a usage reply instead of silence.** `/done ²` passed `isdigit()` and
+  then crashed in `int()`. A 25-digit id crashed `sqlite3` with `OverflowError`. Both
+  happened after `ack()`, so the user saw nothing. A shared `parse_task_id()` accepts only
+  1–12 ASCII digits, and `/done`, the bare-id `/edit <id>` path and `EDIT_TASK_ID_RE` all use
+  it.
+- Added `tests/test_task_ids.py`.
+
 ## 1.0.16
 
 - **R5: an unset `OWNER_ID` no longer causes a bogus warning.** The invite set kept `""` when

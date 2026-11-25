@@ -16,7 +16,7 @@ from slack_sdk.http_retry.builtin_handlers import RateLimitErrorRetryHandler
 from apscheduler.schedulers.background import BackgroundScheduler
 
 # Bumped once per release; see CHANGELOG.md for what each version changed.
-__version__ = "1.0.16"
+__version__ = "1.0.17"
 
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger("task-bot")
@@ -282,7 +282,23 @@ EDIT_FIELD_COLUMNS = {
 }
 EDIT_FIELD_NAMES = set(EDIT_FIELD_COLUMNS)
 
-EDIT_TASK_ID_RE = re.compile(r'^\s*(?P<task_id>\d+)\s+(?P<fields>\S.*)$', re.DOTALL)
+# A task id is 1-12 ASCII digits. re.ASCII matters: without it \d also matches other
+# Unicode digits, and str.isdigit() is even True for "²", which int() then rejects. The
+# length cap keeps it far below SQLite's 64-bit INTEGER limit, which sqlite3 otherwise
+# reports as an OverflowError.
+TASK_ID_PATTERN = r"\d{1,12}"
+TASK_ID_RE = re.compile(TASK_ID_PATTERN, re.ASCII)
+
+
+def parse_task_id(text):
+    """'42' -> 42; anything that isn't a plain task id (after stripping) -> None."""
+    match = TASK_ID_RE.fullmatch((text or "").strip())
+    return int(match.group(0)) if match else None
+
+
+EDIT_TASK_ID_RE = re.compile(
+    rf'^\s*(?P<task_id>{TASK_ID_PATTERN})\s+(?P<fields>\S.*)$', re.DOTALL | re.ASCII
+)
 # A field only starts at the beginning of the fields text or right after whitespace,
 # so `description:` isn't matched inside some longer word.
 EDIT_FIELD_RE = re.compile(
@@ -1318,13 +1334,11 @@ def notify_done(client, task, actor_id):
 @app.command("/done")
 def handle_done(ack, respond, command, client):
     ack()
-    text = command.get("text", "").strip()
-
-    if not text.isdigit():
+    task_id = parse_task_id(command.get("text", ""))
+    if task_id is None:
         respond("Usage: `/done <task_id>`")
         return
 
-    task_id = int(text)
     task = get_task(task_id)
 
     if task is None:
@@ -1351,11 +1365,11 @@ def handle_edit(ack, respond, command, client):
     if task_id is None:
         # A bare task id with no field:value pairs (e.g. "/edit 42") opens a form
         # pre-filled with that task instead of erroring.
-        stripped = text.strip()
-        if stripped.isdigit():
-            task = get_task(int(stripped))
+        bare_task_id = parse_task_id(text)
+        if bare_task_id is not None:
+            task = get_task(bare_task_id)
             if task is None:
-                respond(f"No task #{int(stripped)} found.")
+                respond(f"No task #{bare_task_id} found.")
                 return
             client.views_open(
                 trigger_id=command["trigger_id"],
