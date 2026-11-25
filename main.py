@@ -14,6 +14,9 @@ from slack_bolt.adapter.socket_mode import SocketModeHandler
 from slack_sdk.errors import SlackApiError
 from apscheduler.schedulers.background import BackgroundScheduler
 
+# Bumped once per release; see CHANGELOG.md for what each version changed.
+__version__ = "1.0.1"
+
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger("task-bot")
 
@@ -1575,7 +1578,7 @@ def main():
     scheduler.start()
 
     handler = SocketModeHandler(app, SLACK_APP_TOKEN)
-    logger.info("Bot starting (Socket Mode)...")
+    logger.info("TaskBot v%s starting (Socket Mode)...", __version__)
     handler.start()
 
 
