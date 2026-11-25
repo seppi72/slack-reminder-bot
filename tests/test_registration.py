@@ -113,5 +113,50 @@ class InviteListTests(RegistrationTestBase):
         self.assertNotIn("Not added", reply)
 
 
+class RegisterRaceAndWelcomeTests(RegistrationTestBase):
+    def welcome_text(self):
+        posts = [c for c in self.client.chat_postMessage.call_args_list
+                 if c.kwargs.get("channel") == NEW_CHANNEL]
+        self.assertEqual(len(posts), 1)
+        return posts[0].kwargs["text"]
+
+    def test_welcome_lists_actual_members_without_the_bot(self):
+        self.client.conversations_members.return_value = {
+            "members": [ASSIGNEE, ADMIN, OWNER, "U_TASKBOT"]  # leaders silently skipped
+        }
+
+        reply = self.run_command("/register", f"<@{ASSIGNEE}> someone-tasks")
+
+        welcome = self.welcome_text()
+        for uid in (ASSIGNEE, ADMIN, OWNER):
+            self.assertIn(f"<@{uid}>", welcome)
+        for uid in (*LEADERS, "U_TASKBOT"):
+            self.assertNotIn(f"<@{uid}>", welcome)
+        self.assertIn("Not added", reply)
+        self.assertIn(f"<@{LEADERS[0]}>", reply)
+
+    def test_losing_a_concurrent_register_race_reports_the_orphan_channel(self):
+        def other_register_wins(*args, **kwargs):
+            # the competing /register commits first...
+            main.add_registration(ASSIGNEE, "C_FIRST", "someone-first", None, ADMIN)
+            return {"channel": {"id": NEW_CHANNEL}}
+
+        self.client.conversations_create.side_effect = other_register_wins
+
+        reply = self.run_command("/register", f"<@{ASSIGNEE}> someone-tasks")
+
+        self.assertEqual(main.get_registration_by_assignee(ASSIGNEE)["channel_id"], "C_FIRST")
+        self.assertIn("<#C_FIRST>", reply)
+        self.assertIn(f"<#{NEW_CHANNEL}>", reply)
+        self.assertIn("/freechannel someone-tasks", reply)
+        self.assertNotIn("Registered", reply)
+        self.client.conversations_archive.assert_not_called()
+        self.assertFalse(
+            [c for c in self.client.chat_postMessage.call_args_list
+             if c.kwargs.get("channel") == NEW_CHANNEL],
+            "no welcome message in an orphaned channel",
+        )
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -8,6 +8,20 @@ bot logs it at startup (`TaskBot vX.Y.Z starting`). Each version has a matching 
 Every version deploys the usual way (pull, then `pm2 restart taskbot`) unless its entry says
 otherwise. Versions with extra deploy steps also have an entry in `HANDOFF.md`.
 
+## 1.0.19
+
+- **R9: a `/register` race no longer crashes silently and leaves an unexplained channel.**
+  Two concurrent `/register` runs for the same person both passed the "already registered?"
+  check and both created a channel. The second insert then raised `IntegrityError`, the
+  user got no reply, and the new channel was orphaned. The loser now replies with what
+  happened: which channel the person is actually registered to, which new channel is
+  unlinked, and to archive it by hand and then use `/freechannel` to reuse its name. As
+  agreed, nothing is archived automatically.
+- The welcome message in a new registration channel now lists who actually ended up in it,
+  minus TaskBot itself, instead of everyone the bot tried to invite. The "⚠️ Not added" list
+  is sorted.
+- Added race and welcome tests to `tests/test_registration.py`.
+
 ## 1.0.18
 
 - **R8: an unexpected error now gets a reply instead of silence.** Every handler acks first,

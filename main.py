@@ -16,7 +16,7 @@ from slack_sdk.http_retry.builtin_handlers import RateLimitErrorRetryHandler
 from apscheduler.schedulers.background import BackgroundScheduler
 
 # Bumped once per release; see CHANGELOG.md for what each version changed.
-__version__ = "1.0.18"
+__version__ = "1.0.19"
 
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger("task-bot")
@@ -1064,24 +1064,54 @@ def handle_register(ack, respond, command):
     # couldn't add (wrong workspace, restricted account, etc.) — check who's
     # actually in the channel rather than trusting the invite call didn't raise.
     missing_note = ""
+    actual_members = None
     try:
         members_resp = app.client.conversations_members(channel=channel_id)
         actual_members = set(members_resp.get("members", []))
-        missing = set(invite_ids) - actual_members
+        missing = sorted(set(invite_ids) - actual_members)
         if missing:
             missing_mentions = ", ".join(f"<@{m}>" for m in missing)
             missing_note = f"\n⚠️ Not added (check they're in this workspace): {missing_mentions}"
     except Exception:
         logger.exception("Failed to verify channel membership for %s", channel_id)
 
-    add_registration(assignee_id, channel_id, channel_name, email, created_by)
+    try:
+        add_registration(assignee_id, channel_id, channel_name, email, created_by)
+    except sqlite3.IntegrityError:
+        # Lost a race: another /register for the same person committed between our
+        # "already registered?" check and now, so this run's channel is an orphan.
+        # Don't archive it automatically (destructive) — say what happened instead.
+        logger.warning(
+            "Duplicate registration for %s; channel %s (%s) left unlinked",
+            assignee_id, channel_id, channel_name,
+        )
+        existing = get_registration_by_assignee(assignee_id)
+        existing_note = f" to <#{existing['channel_id']}>" if existing is not None else ""
+        respond(
+            f"<@{assignee_id}> was registered{existing_note} by another `/register` at the "
+            f"same moment, so the channel this one just created, <#{channel_id}> "
+            f"(`{channel_name}`), isn't linked to anyone. Archive it by hand. To reuse its "
+            f"name later, run `/freechannel {channel_name}` after archiving."
+        )
+        return
+
+    # List who actually ended up in the channel (minus TaskBot itself), not who we
+    # meant to invite — the membership check may just have found some weren't added.
+    welcome_members = invite_ids
+    if actual_members is not None:
+        try:
+            bot_user_id = get_bot_user_id()
+        except Exception:
+            logger.exception("auth.test failed; the welcome message may list TaskBot")
+            bot_user_id = None
+        welcome_members = sorted(actual_members - {bot_user_id})
 
     try:
         app.client.chat_postMessage(
             channel=channel_id,
             text=(
                 f"This channel is set up for <@{assignee_id}>'s task reminders. "
-                "Members: " + ", ".join(f"<@{uid}>" for uid in invite_ids)
+                "Members: " + ", ".join(f"<@{uid}>" for uid in welcome_members)
             ),
         )
     except Exception:
