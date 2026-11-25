@@ -139,6 +139,41 @@ class HourlyJobSurvivesBadRowsTests(DBTestBase):
         self.assertIsNotNone(self.column(recent, "last_reminded_at"))
 
 
+class HourlyJobDbAccessTests(DBTestBase):
+    """E1: one registrations query and one connection per run, not one per assignee /
+    per stamped task — while each stamp still commits right after its own post."""
+
+    def test_db_connections_do_not_grow_with_the_number_of_tasks(self):
+        for i in range(10):
+            self.add_task(f"alice-{i}", assignee=ALICE)
+            self.add_task(f"bob-{i}", assignee=BOB)
+
+        real_get_conn = main.get_conn
+        with mock.patch.object(main, "get_conn", side_effect=real_get_conn) as get_conn, \
+                mock.patch.object(main, "get_registration_by_assignee") as per_assignee:
+            main.send_hourly_reminders()
+
+        self.assertEqual(self.post.call_count, 20)
+        per_assignee.assert_not_called()
+        # open tasks + registrations + the shared stamping connection
+        self.assertLessEqual(get_conn.call_count, 3)
+
+    def test_each_stamp_is_committed_before_the_next_post(self):
+        first = self.add_task("first", assignee=ALICE)
+        self.add_task("second", assignee=ALICE)
+        seen = []
+
+        def post(**kwargs):
+            # read with a separate connection: only committed data is visible
+            seen.append(self.column(first, "last_reminded_at"))
+            return {"ok": True}
+
+        self.post.side_effect = post
+        main.send_hourly_reminders()
+
+        self.assertEqual(seen, [None, self.now.isoformat()])
+
+
 class WeeklyReportSurvivesBadRowsTests(DBTestBase):
     def setUp(self):
         super().setUp()

@@ -16,7 +16,7 @@ from slack_sdk.http_retry.builtin_handlers import RateLimitErrorRetryHandler
 from apscheduler.schedulers.background import BackgroundScheduler
 
 # Bumped once per release; see CHANGELOG.md for what each version changed.
-__version__ = "1.0.19"
+__version__ = "1.0.20"
 
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger("task-bot")
@@ -719,19 +719,27 @@ def apply_edit(task_id, task, validated):
     return changes
 
 
-def mark_reminded(task_ids, when_iso):
+def mark_reminded(task_ids, when_iso, conn=None):
     """Stamp last_reminded_at on a batch of tasks right after a reminder for
     them was successfully posted, so the next hourly run knows to wait out
-    that priority's interval before including them again."""
+    that priority's interval before including them again.
+
+    Commits before returning either way. Pass `conn` to reuse one connection across
+    many calls (the hourly job does); without it, one is opened and closed here."""
     if not task_ids:
         return
-    conn = get_conn()
-    conn.executemany(
-        "UPDATE tasks SET last_reminded_at = ? WHERE task_id = ?",
-        [(when_iso, task_id) for task_id in task_ids],
-    )
-    conn.commit()
-    conn.close()
+    own_conn = conn is None
+    if own_conn:
+        conn = get_conn()
+    try:
+        conn.executemany(
+            "UPDATE tasks SET last_reminded_at = ? WHERE task_id = ?",
+            [(when_iso, task_id) for task_id in task_ids],
+        )
+        conn.commit()
+    finally:
+        if own_conn:
+            conn.close()
 
 
 def get_tasks_for_weekly_report(window_start_iso):
@@ -1759,53 +1767,61 @@ def send_hourly_reminders():
     posted, unregistered, failed = 0, [], []
     channels_posted_to = set()
 
-    for assignee_id, assignee_tasks in grouped.items():
-        registration = get_registration_by_assignee(assignee_id)
-        if registration is None:
-            unregistered.append(assignee_id)
-            continue
-
-        channel_id = registration["channel_id"]
-
-        tasks_sorted = sorted(
-            assignee_tasks,
-            key=lambda t: (
-                PRIORITY_RANK.get(effective_priority(t, now.date()), UNKNOWN_PRIORITY_RANK),
-                t["due_date"],
-            ),
-        )
-
-        # One message per task, so each reminder gets its own notification preview
-        # and can be acted on individually.
-        for index, task in enumerate(tasks_sorted):
-            try:
-                blocks, summary = build_task_block(assignee_id, task, now.date())
-                app.client.chat_postMessage(
-                    channel=channel_id,
-                    text=summary,
-                    blocks=blocks,
-                )
-            except Exception:
-                logger.exception(
-                    "Failed to post reminder for task #%s to channel %s for assignee %s",
-                    task["task_id"],
-                    channel_id,
-                    assignee_id,
-                )
-                failed.append((task["task_id"], assignee_id))
+    # One registrations query and one DB connection for the whole run, instead of a
+    # query per assignee and a connection per stamped task. Each stamp still commits
+    # immediately after its own post (see below).
+    registrations = {reg["assignee_id"]: reg for reg in get_all_registrations()}
+    conn = get_conn()
+    try:
+        for assignee_id, assignee_tasks in grouped.items():
+            registration = registrations.get(assignee_id)
+            if registration is None:
+                unregistered.append(assignee_id)
                 continue
 
-            # Stamp this task immediately rather than batching the whole person's
-            # list at the end: if a later post fails or the process dies mid-loop,
-            # the tasks that did go out stay marked and don't get double-reminded.
-            posted += 1
-            channels_posted_to.add(channel_id)
-            mark_reminded([task["task_id"]], now.isoformat())
+            channel_id = registration["channel_id"]
 
-            # Slack rate-limits per channel, so pace consecutive posts to the same
-            # channel — but don't stall before moving on to a different channel.
-            if index < len(tasks_sorted) - 1:
-                time.sleep(REMINDER_POST_DELAY_SECONDS)
+            tasks_sorted = sorted(
+                assignee_tasks,
+                key=lambda t: (
+                    PRIORITY_RANK.get(effective_priority(t, now.date()), UNKNOWN_PRIORITY_RANK),
+                    t["due_date"],
+                ),
+            )
+
+            # One message per task, so each reminder gets its own notification preview
+            # and can be acted on individually.
+            for index, task in enumerate(tasks_sorted):
+                try:
+                    blocks, summary = build_task_block(assignee_id, task, now.date())
+                    app.client.chat_postMessage(
+                        channel=channel_id,
+                        text=summary,
+                        blocks=blocks,
+                    )
+                except Exception:
+                    logger.exception(
+                        "Failed to post reminder for task #%s to channel %s for assignee %s",
+                        task["task_id"],
+                        channel_id,
+                        assignee_id,
+                    )
+                    failed.append((task["task_id"], assignee_id))
+                    continue
+
+                # Stamp this task immediately rather than batching the whole person's
+                # list at the end: if a later post fails or the process dies mid-loop,
+                # the tasks that did go out stay marked and don't get double-reminded.
+                posted += 1
+                channels_posted_to.add(channel_id)
+                mark_reminded([task["task_id"]], now.isoformat(), conn=conn)
+
+                # Slack rate-limits per channel, so pace consecutive posts to the same
+                # channel — but don't stall before moving on to a different channel.
+                if index < len(tasks_sorted) - 1:
+                    time.sleep(REMINDER_POST_DELAY_SECONDS)
+    finally:
+        conn.close()
 
     if unregistered:
         logger.warning(

@@ -8,6 +8,16 @@ bot logs it at startup (`TaskBot vX.Y.Z starting`). Each version has a matching 
 Every version deploys the usual way (pull, then `pm2 restart taskbot`) unless its entry says
 otherwise. Versions with extra deploy steps also have an entry in `HANDOFF.md`.
 
+## 1.0.20
+
+- **E1: the hourly job makes fewer DB round trips.** It loads all registrations once per
+  run instead of running one query per assignee, and stamps `last_reminded_at` through one
+  shared connection instead of opening one per task. Each stamp still commits immediately
+  after its own post, so the partial-failure guarantees are unchanged.
+  `mark_reminded()` takes an optional `conn`.
+- Added DB-access tests to `tests/test_robustness.py`. They cover the bounded connection
+  count, and check that each stamp is committed before the next post.
+
 ## 1.0.19
 
 - **R9: a `/register` race no longer crashes silently and leaves an unexplained channel.**
