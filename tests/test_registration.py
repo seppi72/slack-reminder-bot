@@ -95,5 +95,23 @@ class EmailIdentifierTests(RegistrationTestBase):
                 self.assertEqual(main.unwrap_mailto(token), token)
 
 
+class InviteListTests(RegistrationTestBase):
+    def invited(self):
+        return self.client.conversations_invite.call_args.kwargs["users"]
+
+    def test_invites_assignee_admin_owner_and_leaders_once_each(self):
+        self.run_command("/register", f"<@{ASSIGNEE}> someone-tasks", user_id=OWNER)
+
+        self.assertEqual(sorted(self.invited()), sorted({ASSIGNEE, OWNER, *LEADERS}))
+
+    def test_unset_owner_id_is_not_invited_or_reported_missing(self):
+        with mock.patch.object(main, "OWNER_ID", ""):
+            reply = self.run_command("/register", f"<@{ASSIGNEE}> someone-tasks")
+
+        self.assertNotIn("", self.invited())
+        self.assertNotIn("<@>", reply)
+        self.assertNotIn("Not added", reply)
+
+
 if __name__ == "__main__":
     unittest.main()

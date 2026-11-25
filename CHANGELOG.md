@@ -8,6 +8,14 @@ bot logs it at startup (`TaskBot vX.Y.Z starting`). Each version has a matching 
 Every version deploys the usual way (pull, then `pm2 restart taskbot`) unless its entry says
 otherwise. Versions with extra deploy steps also have an entry in `HANDOFF.md`.
 
+## 1.0.16
+
+- **R5: an unset `OWNER_ID` no longer causes a bogus warning.** The invite set kept `""` when
+  `OWNER_ID` was empty. `""` was sent to Slack and then always reported back as
+  "⚠️ Not added: <@>". Empty ids are now dropped, and the invite list is sorted so it's
+  deterministic.
+- Added invite-list tests to `tests/test_registration.py`.
+
 ## 1.0.15
 
 - **R3: double-tapping Done no longer sends duplicate notifications.** The Done button and

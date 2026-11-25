@@ -16,7 +16,7 @@ from slack_sdk.http_retry.builtin_handlers import RateLimitErrorRetryHandler
 from apscheduler.schedulers.background import BackgroundScheduler
 
 # Bumped once per release; see CHANGELOG.md for what each version changed.
-__version__ = "1.0.15"
+__version__ = "1.0.16"
 
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger("task-bot")
@@ -1028,9 +1028,10 @@ def handle_register(ack, respond, command):
 
     channel_id = create_resp["channel"]["id"]
 
-    # invite assignee, the admin running the command, and both team leaders (deduped)
-    invite_ids = {assignee_id, created_by, OWNER_ID, *TEAM_LEADER_IDS}
-    invite_ids = list(invite_ids)
+    # invite assignee, the admin running the command, the owner and the team leaders
+    # (deduped). An unset OWNER_ID is "" — drop it, or it's sent to Slack and then always
+    # reported as "Not added: <@>".
+    invite_ids = sorted({assignee_id, created_by, OWNER_ID, *TEAM_LEADER_IDS} - {""})
 
     try:
         app.client.conversations_invite(channel=channel_id, users=invite_ids, force=True)
