@@ -205,8 +205,9 @@ Shortcuts** turned on for the app (see [Setup](#setup)), but no extra scopes.
 ### Hourly job
 
 A scheduled job runs every hour on the hour, Eastern Time. It only actually
-sends reminders during working hours (9am–9pm ET) — outside that window it's a
-no-op.
+sends reminders during working hours, 9am–9pm ET, Monday to Friday. Outside that
+window, including all of Saturday and Sunday, it's a no-op for every priority,
+overdue tasks included. The Friday report is unaffected.
 
 Each task that's due for a reminder gets its own separate message in the
 assignee's channel, rather than one combined message listing everything at
@@ -230,8 +231,8 @@ its priority:
 | Priority | Reminded every |
 |---|---|
 | HIGH | 1 hour |
-| MEDIUM | 12 hours |
-| LOW | 24 hours |
+| MEDIUM | 6 hours (9am and 3pm) |
+| LOW | 24 hours (9am) |
 | Overdue (past due date, any original priority) | 1 hour |
 
 Once a task's due date passes, it's treated as overdue ("BACKLOG") for display
@@ -259,7 +260,7 @@ above.
 /addtask @person "Call vendor about renewal" 2026-08-14 MEDIUM remind:2026-08-12
 ```
 Creates the task now; reminders start Aug 12 (two days before it's due) and
-then repeat every 12 hours until it's marked done or goes overdue.
+then repeat twice a day (9am and 3pm) until it's marked done or goes overdue.
 
 The `remind:` date must be on or before the due date — the bot rejects it
 otherwise.

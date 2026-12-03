@@ -156,7 +156,9 @@ BACKLOG for overdue tasks). Once a task's due date passes it becomes "BACKLOG" f
 reminder purposes regardless of its original priority, and reverts to hourly nagging —
 `effective_priority()` is the single source of truth for this and must be used anywhere a
 task's current (as opposed to originally-set) priority matters. Reminders are also silent
-entirely outside 9am–9pm ET (`is_working_hours`), and a task with a future `remind_from`
+entirely outside 9am–9pm ET and all weekend (`is_working_hours`, `WEEKEND_WEEKDAYS`). The
+sending runs are 09:00–20:00, so an interval only works as intended if it fits that window:
+MEDIUM's 6 hours means 9am and 3pm. A task with a future `remind_from`
 (`remind:` flag on `/addtask`) stays silent until that date regardless of priority. Each due
 task gets its own `chat_postMessage` (one per-task block builder returning a section + a
 Done/Edit actions row, no bundling of an assignee's tasks into a single message), with

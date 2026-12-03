@@ -16,7 +16,7 @@ from slack_sdk.http_retry.builtin_handlers import RateLimitErrorRetryHandler
 from apscheduler.schedulers.background import BackgroundScheduler
 
 # Bumped once per release; see CHANGELOG.md for what each version changed.
-__version__ = "1.0.23"
+__version__ = "1.1.0"
 
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger("task-bot")
@@ -115,9 +115,13 @@ def _option_for_priority(priority):
 # reminder if at least this many hours have passed since it was last reminded.
 # BACKLOG (i.e. overdue) tasks nag hourly regardless of their original priority,
 # since something being overdue is more urgent than its original label.
+#
+# The runs that send are 09:00 through 20:00, so an interval only means what it says
+# if it fits inside that window: MEDIUM's 6 hours gives 9am and 3pm (twice a day). The
+# old 12 hours could never fit twice, so MEDIUM was effectively daily, the same as LOW.
 REMINDER_INTERVAL_HOURS = {
     "HIGH": 1,
-    "MEDIUM": 12,
+    "MEDIUM": 6,
     "LOW": 24,
     "BACKLOG": 1,
 }
@@ -221,9 +225,14 @@ def effective_priority(task, today_date):
 
 NON_WORKING_START_HOUR = 21  # 9pm EST — reminders stop at/after this hour
 NON_WORKING_END_HOUR = 9     # 9am EST — reminders resume at/after this hour
+# Saturday and Sunday (weekday() 5 and 6) are silent all day, for every priority,
+# overdue tasks included. Only reminders: the Friday report is scheduled separately.
+WEEKEND_WEEKDAYS = {5, 6}
 
 
 def is_working_hours(now_dt):
+    if now_dt.weekday() in WEEKEND_WEEKDAYS:
+        return False
     hour = now_dt.hour
     if NON_WORKING_START_HOUR > NON_WORKING_END_HOUR:
         # window wraps past midnight, e.g. 9pm -> 9am.

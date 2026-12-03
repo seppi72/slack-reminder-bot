@@ -1,12 +1,23 @@
 # Changelog
 
 Every TaskBot release, newest first. Versions follow [Semantic Versioning](https://semver.org):
-bug fixes bump the patch number. The running version is `__version__` in `main.py`, and the
+bug fixes bump the patch number, and new features or behavior changes bump the minor
+number. The running version is `__version__` in `main.py`, and the
 bot logs it at startup (`TaskBot vX.Y.Z starting`). Each version has a matching git tag
-(`vX.Y.Z`). Item IDs such as B6 refer to `MAINTENANCE_REVIEW.md`.
+(`vX.Y.Z`). Item IDs such as B6 or M1 refer to `MAINTENANCE_REVIEW.md`.
 
 Every version deploys the usual way (pull, then `pm2 restart taskbot`) unless its entry says
 otherwise. Versions with extra deploy steps also have an entry in `HANDOFF.md`.
+
+## 1.1.0
+
+- **B5: MEDIUM reminds twice a day, and weekends are silent.** Behavior change.
+  - MEDIUM's interval is now 6 hours instead of 12. Reminders only send on the 09:00–20:00
+    runs, so 12 hours never fit twice and MEDIUM was effectively once a day, the same as
+    LOW. It is now 9am and 3pm.
+  - No reminders on Saturday or Sunday, for any priority, overdue tasks included
+    (`WEEKEND_WEEKDAYS`). The Friday report is unaffected.
+- Added `tests/test_cadence.py`, which simulates whole days of hourly runs.
 
 ## 1.0.23
 
