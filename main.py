@@ -16,7 +16,7 @@ from slack_sdk.http_retry.builtin_handlers import RateLimitErrorRetryHandler
 from apscheduler.schedulers.background import BackgroundScheduler
 
 # Bumped once per release; see CHANGELOG.md for what each version changed.
-__version__ = "1.4.0"
+__version__ = "1.5.0"
 
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger("task-bot")
@@ -311,6 +311,9 @@ EDIT_FIELD_COLUMNS = {
     "remind_from": "remind_from",
 }
 EDIT_FIELD_NAMES = set(EDIT_FIELD_COLUMNS)
+# A remind_from value that clears it instead of setting a date: `/edit 42 remind_from:none`
+# (or an empty `remind_from:`).
+REMIND_FROM_CLEAR_VALUES = {"", "none"}
 
 # A task id is 1-12 ASCII digits. re.ASCII matters: without it \d also matches other
 # Unicode digits, and str.isdigit() is even True for "²", which int() then rejects. The
@@ -691,6 +694,9 @@ def validate_edit_fields(task, raw_fields):
             if value not in VALID_PRIORITIES:
                 valid = ", ".join(sorted(VALID_PRIORITIES, key=lambda p: PRIORITY_RANK[p]))
                 return None, "priority", f"`{raw_value}` isn't a valid `priority`. Use one of: {valid}."
+        elif field == "remind_from" and value.lower() in REMIND_FROM_CLEAR_VALUES:
+            # clears it: reminders follow the normal cadence again from the next run
+            value = None
         else:  # due / remind_from — both are plain YYYY-MM-DD dates
             try:
                 # Re-format through strftime rather than storing the raw input: strptime
@@ -722,7 +728,9 @@ def format_change(field, old, new):
     if field == "description":
         old, new = format_description(old), format_description(new)
     cadence_note = " (reminder cadence reset)" if field == "priority" else ""
-    return f"• {field}: {old if old is not None else '(none)'} -> {new}{cadence_note}"
+    old = old if old is not None else "(none)"
+    new = new if new is not None else "(none)"
+    return f"• {field}: {old} -> {new}{cadence_note}"
 
 
 def apply_edit(task_id, task, validated):
@@ -872,6 +880,12 @@ def build_addtask_modal(private_metadata):
     }
 
 
+REMIND_CLEAR_OPTION = {
+    "text": {"type": "plain_text", "text": "Remove it — remind on the normal schedule"},
+    "value": "clear",
+}
+
+
 def build_edit_modal(task, private_metadata):
     due_element = {"type": "datepicker", "action_id": "due_input"}
     if task["due_date"]:
@@ -880,6 +894,21 @@ def build_edit_modal(task, private_metadata):
     remind_element = {"type": "datepicker", "action_id": "remind_input"}
     if task["remind_from"]:
         remind_element["initial_date"] = task["remind_from"]
+    # A Slack date picker can't be emptied once it has a date, so clearing a set
+    # remind_from needs its own control. Only offered when there's something to clear.
+    clear_blocks = []
+    if task["remind_from"]:
+        clear_blocks.append({
+            "type": "input",
+            "block_id": "remind_clear_block",
+            "optional": True,
+            "label": {"type": "plain_text", "text": "Clear remind date"},
+            "element": {
+                "type": "checkboxes",
+                "action_id": "remind_clear",
+                "options": [REMIND_CLEAR_OPTION],
+            },
+        })
 
     return {
         "type": "modal",
@@ -923,8 +952,9 @@ def build_edit_modal(task, private_metadata):
                 "optional": True,
                 "label": {"type": "plain_text", "text": "Remind starting"},
                 "element": remind_element,
-                "hint": {"type": "plain_text", "text": "Leave blank to keep it unchanged — there's no way to clear it back to unset here."},
+                "hint": {"type": "plain_text", "text": "Reminders stay silent until this date. Leave blank to keep it unchanged."},
             },
+            *clear_blocks,
         ],
     }
 
@@ -1466,7 +1496,7 @@ def handle_edit(ack, respond, command, client):
 
         respond(
             "Usage: `/edit <task_id> field:value [field:value ...]` — editable fields: "
-            "description, due, priority, remind_from (or remind).\n"
+            "description, due, priority, remind_from (or remind; `none` clears it).\n"
             "Example: `/edit 42 due:2026-08-20 priority:HIGH`\n"
             "Or just `/edit <task_id>` with nothing else to fill out a form instead.\n"
             f"Here's exactly what I received:\n```{text!r}```"
@@ -1560,9 +1590,15 @@ def handle_edit_submission(ack, body, view, client):
         "priority": values["priority_block"]["priority_select"]["selected_option"]["value"],
         "remind_from": values["remind_block"]["remind_input"].get("selected_date"),
     }
-    # remind_from is optional in the modal — an unset/cleared date picker means "leave
+    # remind_from is optional in the modal — an unset date picker means "leave
     # unchanged", the same as simply not supplying remind_from: to the typed command.
-    if not raw_fields["remind_from"]:
+    # The "Clear remind date" checkbox clears it, whatever the picker says.
+    clear_selected = (
+        values.get("remind_clear_block", {}).get("remind_clear", {}).get("selected_options") or []
+    )
+    if any(option.get("value") == "clear" for option in clear_selected):
+        raw_fields["remind_from"] = "none"
+    elif not raw_fields["remind_from"]:
         del raw_fields["remind_from"]
 
     if not raw_fields["description"] or not raw_fields["description"].strip():

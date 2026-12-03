@@ -115,7 +115,7 @@ Editable fields:
 | `description` | New task text. |
 | `due` | New due date, `YYYY-MM-DD` (Eastern Time). |
 | `priority` | `HIGH`, `MEDIUM`, or `LOW`. |
-| `remind_from` (or `remind`) | New deferred-reminder start date, `YYYY-MM-DD` — see [Deferred reminders](#deferred-reminders-remind). `remind:` is the same name `/addtask` uses. |
+| `remind_from` (or `remind`) | New deferred-reminder start date, `YYYY-MM-DD` — see [Deferred reminders](#deferred-reminders-remind). `remind:` is the same name `/addtask` uses. `remind_from:none` (or an empty `remind_from:`) removes it. |
 
 Notes:
 
@@ -197,7 +197,8 @@ Easier on a phone than typing quoted text and dates:
   due date, priority and optional remind date.
 - **`/edit <task_id>`** with nothing after the id opens a form pre-filled with that
   task. It checks the same rules as typed `/edit`, and shows errors under the field.
-  Leaving the remind date blank keeps the current one, so it can't be cleared here.
+  Leaving the remind date blank keeps the current one. To remove a remind date, tick
+  **Clear remind date**, which only appears when the task has one.
 - **Every reminder** has ✅ Done and ✏️ Edit buttons. Done marks the task done, swaps the
   reminder for a confirmation (so it can't be clicked twice), and notifies the creator
   or assignee like `/done`. Edit opens the edit form.

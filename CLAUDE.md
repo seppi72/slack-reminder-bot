@@ -138,7 +138,10 @@ is not enough, though no new scopes are needed.
 `/addtask` with no arguments, and `/edit <task_id>` with a bare task id and no `field:value`
 pairs, open a Block Kit modal (`build_addtask_modal()`/`build_edit_modal()`) instead of showing
 a usage error — a real user-picker, date-pickers, and a priority select, pre-filled from the
-task's current row for edits. Typed usage of both commands is completely unchanged; the modals
+task's current row for edits. A Slack date picker can't be emptied once set, so the edit
+modal clears `remind_from` through a separate "Clear remind date" checkbox (`remind_clear_block`,
+only present when the task has one); typed `/edit` clears it with `remind_from:none`
+(`REMIND_FROM_CLEAR_VALUES`). Typed usage of both commands is completely unchanged; the modals
 are additive. Modal submissions are handled by `@app.view("addtask_modal")` and
 `@app.view("edit_task_modal")`; the edit one calls the same `validate_edit_fields()`/
 `apply_edit()` functions the typed `/edit` uses, so there's exactly one rulebook for what's a

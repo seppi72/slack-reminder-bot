@@ -9,6 +9,19 @@ bot logs it at startup (`TaskBot vX.Y.Z starting`). Each version has a matching 
 Every version deploys the usual way (pull, then `pm2 restart taskbot`) unless its entry says
 otherwise. Versions with extra deploy steps also have an entry in `HANDOFF.md`.
 
+## 1.5.0
+
+- **M5: a remind date can be removed.** Before, a task's `remind_from` could be changed but
+  never unset.
+  - Typed: `/edit 42 remind_from:none` (or `remind:none`, or an empty `remind_from:`).
+  - Edit form: a new **Clear remind date** checkbox, shown only when the task has a remind
+    date. A Slack date picker can't be emptied once it has a date, so a blank picker still
+    means "keep it".
+  - Clearing doesn't reset the reminder clock. The task follows its normal cadence from the
+    next run.
+  - Confirmations show an unset value as `(none)` on both sides of the arrow.
+- More tests in `tests/test_edit_fields.py`.
+
 ## 1.4.0
 
 - **M9: reminder notifications say what the task is.** A reminder's top-level `text`,
