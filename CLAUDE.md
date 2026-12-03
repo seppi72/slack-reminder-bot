@@ -122,7 +122,8 @@ there is no quoting mechanism, and a `description` value containing literal `due
 `remind_from:` text will be misparsed as the start of a new field. Validation and applying the
 edit are `validate_edit_fields()`/`apply_edit()` — the single source of truth used by both the
 typed command and the edit modal (see below), so a rule only has to be written once. Validation
-mirrors `/addtask`'s (date format, priority in HIGH/MEDIUM/LOW, `remind_from` on or before
+mirrors `/addtask`'s (date format, a new `due` not before today per `past_due_error()`, priority
+in HIGH/MEDIUM/LOW, `remind_from` on or before
 `due`) and is atomic: every supplied field is validated first, and only if all pass is anything
 written, so a bad value never leaves a half-applied edit. The `remind_from <= due` check uses
 the post-edit values — the newly supplied one where given, the task's stored one otherwise — so

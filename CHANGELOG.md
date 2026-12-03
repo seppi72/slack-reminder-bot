@@ -9,6 +9,15 @@ bot logs it at startup (`TaskBot vX.Y.Z starting`). Each version has a matching 
 Every version deploys the usual way (pull, then `pm2 restart taskbot`) unless its entry says
 otherwise. Versions with extra deploy steps also have an entry in `HANDOFF.md`.
 
+## 1.7.0
+
+- **M10: due dates in the past are rejected.** A mistyped year (`2025-` for `2026-`) used to
+  create a task that was overdue from the start and nagged every hour. Now typed `/addtask`,
+  the add-task form, typed `/edit` and the edit form all refuse a due date before today
+  (Eastern Time), with `past_due_error()` as the single rule. Today is allowed. Restating an
+  overdue task's current due date is not an error, so its other fields can still be edited.
+- Added `tests/test_past_due.py`.
+
 ## 1.6.0
 
 - **M11: the edit form no longer overwrites other people's changes.** The form submits every

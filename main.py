@@ -17,7 +17,7 @@ from slack_sdk.http_retry.builtin_handlers import RateLimitErrorRetryHandler
 from apscheduler.schedulers.background import BackgroundScheduler
 
 # Bumped once per release; see CHANGELOG.md for what each version changed.
-__version__ = "1.6.0"
+__version__ = "1.7.0"
 
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger("task-bot")
@@ -233,6 +233,18 @@ def format_description(description):
     grow the text up to 5x (& -> &amp;), so 500 raw chars stay under a section's
     3000-char limit."""
     return render_description(truncate_description(description))
+
+
+def past_due_error(due_date):
+    """The error to show for a new due date (YYYY-MM-DD) that is already in the past,
+    or None if it's today or later. A typo'd year (2025- for 2026-) would otherwise
+    create a task that's overdue from the start and nags every hour."""
+    if datetime.strptime(due_date, "%Y-%m-%d").date() < now_est().date():
+        return (
+            f"The due date {due_date} is already in the past. "
+            "Pick today or a later date (Eastern Time)."
+        )
+    return None
 
 
 def effective_priority(task, today_date):
@@ -709,6 +721,12 @@ def validate_edit_fields(task, raw_fields):
                 value = datetime.strptime(value, "%Y-%m-%d").strftime("%Y-%m-%d")
             except ValueError:
                 return None, field, f"That `{field}` date doesn't look valid. Use YYYY-MM-DD (Eastern Time)."
+            # Only a due date being moved is checked: restating an overdue task's
+            # current due date is a no-op, not an error.
+            if field == "due" and value != task["due_date"]:
+                past_error = past_due_error(value)
+                if past_error:
+                    return None, "due", past_error
         validated[field] = value
 
     # Cross-field check against the state the task would END UP in, so editing only one
@@ -1034,6 +1052,10 @@ def handle_addtask(ack, respond, command, client):
         datetime.strptime(due_date, "%Y-%m-%d")
     except ValueError:
         respond("That date doesn't look valid. Use YYYY-MM-DD (Eastern Time).")
+        return
+    past_error = past_due_error(due_date)
+    if past_error:
+        respond(past_error)
         return
 
     priority_input = rest_match.group("priority")
@@ -1567,6 +1589,8 @@ def handle_addtask_submission(ack, body, view, client):
         errors["description_block"] = "Description can't be empty."
     if not due_date:
         errors["due_block"] = "Pick a due date."
+    elif past_due_error(due_date):
+        errors["due_block"] = past_due_error(due_date)
     if remind_from and due_date:
         remind_dt = datetime.strptime(remind_from, "%Y-%m-%d").date()
         due_dt = datetime.strptime(due_date, "%Y-%m-%d").date()

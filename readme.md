@@ -81,6 +81,9 @@ Existing commands (`/addtask`, `/done`, `/register`, `/unregister`,
 Creates a task assigned to `@person`, due on the given date (Eastern Time).
 
 - Priority is optional and defaults to `MEDIUM`.
+- The due date can't be in the past (today is fine). This catches a mistyped year,
+  which would otherwise create a task that's overdue from the start. The same rule
+  applies in the form and when `/edit` moves a due date.
 - `remind:YYYY-MM-DD` is optional and controls when reminders *start* — see
   [Deferred reminders](#deferred-reminders-remind) below. Without it, reminders
   start immediately.
@@ -119,8 +122,9 @@ Editable fields:
 
 Notes:
 
-- **Same validation as `/addtask`.** Dates must be `YYYY-MM-DD`, priority must be
-  one of the three values, and `remind_from` must still be on or before `due` —
+- **Same validation as `/addtask`.** Dates must be `YYYY-MM-DD`, a new `due` can't
+  be in the past (restating an overdue task's current due date is fine), priority
+  must be one of the three values, and `remind_from` must still be on or before `due` —
   checked against whichever of the two ends up in effect after the edit (the new
   value if you supplied one, otherwise the task's current value).
 - **All-or-nothing.** Every supplied field is validated before any of them is
