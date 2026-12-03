@@ -301,3 +301,33 @@ at worst, a description containing a raw `<` renders oddly. For a byte-for-byte 
 the data too, stop the bot and restore the backup from step 1
 (`cp tasks-before-v1.0.14.db tasks.db`). That loses any tasks created or changed since the
 deploy.
+
+## v1.2.0: Admin-only channel commands
+
+**What changed**
+
+`/register`, `/unregister` and `/freechannel` now only work for the admins: `OWNER_ID`
+plus everyone in `TEAM_LEADER_IDS`. Anyone else gets "Only the owner and team leaders can
+use `/register`." and nothing is touched in Slack.
+
+**Why**
+
+Any workspace member could create private channels, archive anyone's channel or rename
+channels.
+
+**How to test before deploying to the droplet**
+
+`tests/test_admin.py`.
+
+**Deploy steps**
+
+1. On the droplet, check `.env` before restarting. `OWNER_ID` and `TEAM_LEADER_IDS` must
+   hold the real member IDs of everyone who should manage channels. If both are empty,
+   nobody can run these three commands.
+2. Pull, then `pm2 restart taskbot`.
+3. As an admin, run `/register` with no arguments: you should get the usage text. A
+   non-admin should get the "Only the owner and team leaders" reply.
+
+**Rollback**
+
+Check out the previous version and restart. Nothing is stored.

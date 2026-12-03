@@ -30,6 +30,9 @@ instead of one noisy shared channel.
      every registration channel.
    - `OWNER_ID` — Slack member ID always invited to every registration channel.
 
+   The owner and the team leaders are TaskBot's **admins**: only they can run
+   `/register`, `/unregister` and `/freechannel`.
+
    Every workspace-identifying value (tokens, channel/user IDs) lives in `.env`,
    never hardcoded in `main.py` — `.env` is git-ignored, so nothing workspace-specific
    is ever committed. Leaving `OWNER_ID`/`TEAM_LEADER_IDS` unset causes confusing,
@@ -153,6 +156,9 @@ command in the Slack app config before Slack will route it to the bot at all** �
 see [Registering the `/edit` slash command](#registering-the-edit-slash-command).
 
 ### `/register @person channel-name` or `/register email@company.com channel-name`
+
+Admins only (`OWNER_ID` and `TEAM_LEADER_IDS`), like `/unregister` and
+`/freechannel`. Anyone else gets "Only the owner and team leaders can use …".
 
 One-time setup per person. Creates a new **private** channel with that exact
 name, and invites the assignee, whoever ran the command, `OWNER_ID`, and every
@@ -328,7 +334,8 @@ are in `HANDOFF.md`.
   and convert it if appropriate. Not something the bot's scopes can fix.
 - **`TEAM_LEADER_IDS` / `OWNER_ID` unset in `.env`** is a common cause of
   invite failures that otherwise look unrelated — check these first (the bot
-  logs a startup warning if either is missing).
+  logs a startup warning if either is missing). With both unset, nobody is an
+  admin, so `/register`, `/unregister` and `/freechannel` refuse everyone.
 - **Deploying a new slash command isn't enough to make it exist.** The command
   also has to be created in the Slack app config, or Slack never routes it to
   the bot and users just see "command not found" against perfectly working

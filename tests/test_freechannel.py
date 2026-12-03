@@ -31,9 +31,12 @@ class FreeChannelTests(unittest.TestCase):
     def setUp(self):
         self.client = mock.MagicMock()
         self.client.auth_test.return_value = {"user_id": BOT_USER_ID}
-        patcher = mock.patch.object(main.app, "client", self.client)
-        patcher.start()
-        self.addCleanup(patcher.stop)
+        for patcher in (
+            mock.patch.object(main.app, "client", self.client),
+            mock.patch.object(main, "OWNER_ID", "U_ADMIN"),
+        ):
+            patcher.start()
+            self.addCleanup(patcher.stop)
         self.addCleanup(main._bot_identity.update, {"user_id": None})
         main._bot_identity["user_id"] = None
         self.handler = get_handler("command", "/freechannel")

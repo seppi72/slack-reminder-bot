@@ -16,7 +16,7 @@ from slack_sdk.http_retry.builtin_handlers import RateLimitErrorRetryHandler
 from apscheduler.schedulers.background import BackgroundScheduler
 
 # Bumped once per release; see CHANGELOG.md for what each version changed.
-__version__ = "1.1.0"
+__version__ = "1.2.0"
 
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger("task-bot")
@@ -54,6 +54,24 @@ if not OWNER_ID or not TEAM_LEADER_IDS:
         "OWNER_ID and/or TEAM_LEADER_IDS are not set in .env — /register invites will "
         "be incomplete until they are."
     )
+
+
+def is_admin(user_id):
+    """Whether user_id may run the channel-managing commands (/register, /unregister,
+    /freechannel) and manage any task: the owner or a team leader. Reads the module
+    globals at call time, so an empty OWNER_ID or TEAM_LEADER_IDS just means fewer
+    admins, never that "" matches."""
+    return bool(user_id) and user_id in ({OWNER_ID, *TEAM_LEADER_IDS} - {""})
+
+
+def reject_non_admin(command, respond, name):
+    """For the admin-only slash command `name`: reply and return True if the caller
+    isn't an admin (the handler then stops), else return False."""
+    if is_admin(command.get("user_id")):
+        return False
+    respond(f"Only the owner and team leaders can use `{name}`.")
+    return True
+
 
 # set timezone to Eastern Time (handles EST/EDT automatically)
 EST_TZ = ZoneInfo("America/New_York")
@@ -985,6 +1003,8 @@ def handle_addtask(ack, respond, command, client):
 @app.command("/register")
 def handle_register(ack, respond, command):
     ack()
+    if reject_non_admin(command, respond, "/register"):
+        return
     text = command.get("text", "").strip()
 
     match = REGISTER_RE.match(text)
@@ -1140,6 +1160,8 @@ def handle_register(ack, respond, command):
 @app.command("/unregister")
 def handle_unregister(ack, respond, command):
     ack()
+    if reject_non_admin(command, respond, "/unregister"):
+        return
     text = unwrap_mailto(command.get("text", "").strip())
 
     if not text:
@@ -1239,6 +1261,8 @@ def handle_unregister(ack, respond, command):
 @app.command("/freechannel")
 def handle_freechannel(ack, respond, command):
     ack()
+    if reject_non_admin(command, respond, "/freechannel"):
+        return
     name = command.get("text", "").strip().lower()
 
     if not name:

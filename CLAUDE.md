@@ -55,7 +55,8 @@ the same category as registering a new slash command.
 
 Before this bot is functional, `.env` must have real Slack member IDs for `TEAM_LEADER_IDS`
 (auto-invited to every registration channel) and `OWNER_ID` (always invited to every
-registration channel). Left unset, `main.py` logs a startup warning, but invites will still be
+registration channel). Together they are the admins, the only people who can run
+`/register`, `/unregister` and `/freechannel`. Left unset, `main.py` logs a startup warning, but invites will still be
 incomplete — check `.env` first when `/register` misbehaves.
 
 ## Architecture
@@ -91,6 +92,9 @@ links stay live. Special mentions (`<!here>`, `<!channel>`, `<!everyone>`, `<!su
 become inert `@here`-style text, because otherwise a reminder would ping the whole channel on
 every run. The edit modal's `initial_value` uses the stored plain text directly, since
 `plain_text_input` is not mrkdwn. A new render site must use `format_description()`.
+
+**Admins**: `OWNER_ID` plus `TEAM_LEADER_IDS` (`is_admin()`). `/register`, `/unregister` and
+`/freechannel` start with `reject_non_admin()`, which replies and stops for anyone else.
 
 **Registration model**: a person must be `/register`ed (one real private Slack channel per
 assignee, tracked in `registrations` keyed by `assignee_id`) before their tasks generate

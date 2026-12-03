@@ -9,6 +9,14 @@ bot logs it at startup (`TaskBot vX.Y.Z starting`). Each version has a matching 
 Every version deploys the usual way (pull, then `pm2 restart taskbot`) unless its entry says
 otherwise. Versions with extra deploy steps also have an entry in `HANDOFF.md`.
 
+## 1.2.0
+
+- **S2 (second half): admin-only channel commands.** Behavior change. `/register`,
+  `/unregister` and `/freechannel` now refuse anyone who isn't `OWNER_ID` or in
+  `TEAM_LEADER_IDS` (`is_admin()`, `reject_non_admin()`). The check runs before anything
+  else, including the usage text. Check `.env` before deploying; see `HANDOFF.md`.
+- Added `tests/test_admin.py`. The registration and `/freechannel` tests now run as an admin.
+
 ## 1.1.0
 
 - **B5: MEDIUM reminds twice a day, and weekends are silent.** Behavior change.
