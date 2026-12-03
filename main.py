@@ -17,7 +17,7 @@ from slack_sdk.http_retry.builtin_handlers import RateLimitErrorRetryHandler
 from apscheduler.schedulers.background import BackgroundScheduler
 
 # Bumped once per release; see CHANGELOG.md for what each version changed.
-__version__ = "1.9.0"
+__version__ = "1.10.0"
 
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger("task-bot")
@@ -315,18 +315,26 @@ UNREGISTER_MENTION_RE = re.compile(
     r'^\s*(?:<@(?P<user_id>\w+)(?:\|[^>]*)?>|@(?P<username>[A-Za-z0-9_.\-]+))\s*$'
 )
 
-# /edit — user-facing field name -> the tasks column it writes to. Only `due` differs
-# from its column name; the other three are spelled the same as their columns.
+# /edit — user-facing field name -> the tasks column it writes to. `due` and `assignee`
+# differ from their column names; the others are spelled the same as their columns.
 EDIT_FIELD_COLUMNS = {
     "description": "description",
     "due": "due_date",
     "priority": "priority",
     "remind_from": "remind_from",
+    "assignee": "assignee_id",
 }
 EDIT_FIELD_NAMES = set(EDIT_FIELD_COLUMNS)
 # A remind_from value that clears it instead of setting a date: `/edit 42 remind_from:none`
 # (or an empty `remind_from:`).
 REMIND_FROM_CLEAR_VALUES = {"", "none"}
+# A validated assignee is a Slack user id; typed /edit resolves a mention or @username
+# to one before validation (resolve_assignee_value()).
+USER_ID_RE = re.compile(r'^[UW]\w+$')  # same id shape MENTION_RE accepts
+# The value of a typed `assignee:` — a linked mention or a plain @username.
+ASSIGNEE_VALUE_RE = re.compile(
+    r'^(?:<@(?P<user_id>[UW]\w+)(?:\|[^>]*)?>|@(?P<username>[A-Za-z0-9_.\-]+))$'
+)
 
 # A task id is 1-12 ASCII digits. re.ASCII matters: without it \d also matches other
 # Unicode digits, and str.isdigit() is even True for "²", which int() then rejects. The
@@ -348,7 +356,7 @@ EDIT_TASK_ID_RE = re.compile(
 # A field only starts at the beginning of the fields text or right after whitespace,
 # so `description:` isn't matched inside some longer word.
 EDIT_FIELD_RE = re.compile(
-    r'(?:^|(?<=\s))(description|due|priority|remind_from|remind):', re.IGNORECASE
+    r'(?:^|(?<=\s))(description|due|priority|remind_from|remind|assignee):', re.IGNORECASE
 )
 # Alternative spellings accepted by the typed /edit -> the canonical field name.
 # `remind:` is what /addtask calls the same date, so people reach for it in /edit too.
@@ -707,6 +715,9 @@ def validate_edit_fields(task, raw_fields):
             if value not in VALID_PRIORITIES:
                 valid = ", ".join(sorted(VALID_PRIORITIES, key=lambda p: PRIORITY_RANK[p]))
                 return None, "priority", f"`{raw_value}` isn't a valid `priority`. Use one of: {valid}."
+        elif field == "assignee":
+            if not USER_ID_RE.match(value):
+                return None, "assignee", "Pick the new `assignee` from the mention dropdown."
         elif field == "remind_from" and value.lower() in REMIND_FROM_CLEAR_VALUES:
             # clears it: reminders follow the normal cadence again from the next run
             value = None
@@ -742,11 +753,22 @@ def validate_edit_fields(task, raw_fields):
     return validated, None, None
 
 
+def can_reassign(task, user_id):
+    """Only the task's assignee, its creator or an admin may change who it's assigned
+    to. Every other field stays open to anyone, like /done."""
+    return user_id in (task["assignee_id"], task["created_by"]) or is_admin(user_id)
+
+
+REASSIGN_DENIED = "Only the assignee, the person who created the task, or an admin can reassign it."
+
+
 def format_change(field, old, new):
     """One '• field: old -> new' line of an edit confirmation (typed /edit and modal)."""
     if field == "description":
         old, new = format_description(old), format_description(new)
-    cadence_note = " (reminder cadence reset)" if field == "priority" else ""
+    elif field == "assignee":
+        old, new = f"<@{old}>", f"<@{new}>"
+    cadence_note = " (reminder cadence reset)" if field in ("priority", "assignee") else ""
     old = old if old is not None else "(none)"
     new = new if new is not None else "(none)"
     return f"• {field}: {old} -> {new}{cadence_note}"
@@ -771,9 +793,10 @@ def apply_edit(task_id, task, validated):
     if not updates:
         return changes
 
-    if "priority" in updates:
+    if "priority" in updates or "assignee_id" in updates:
         # Start the new priority's cadence now rather than waiting out however much
-        # of the old interval had already elapsed since the last reminder.
+        # of the old interval had already elapsed since the last reminder. A new
+        # assignee starts fresh too (announce_reassignment() then stamps it).
         updates["last_reminded_at"] = None
 
     update_task(task_id, updates)
@@ -838,6 +861,7 @@ def get_tasks_for_weekly_report(window_start_iso):
 # block_id the view doesn't have, so these must match build_edit_modal() exactly — note
 # remind_from's block is `remind_block`, not `remind_from_block`.
 EDIT_FIELD_BLOCKS = {
+    "assignee": "assignee_block",
     "description": "description_block",
     "due": "due_block",
     "priority": "priority_block",
@@ -913,6 +937,7 @@ def edit_form_values(task):
         "due": task["due_date"],
         "priority": _option_for_priority(task["priority"])["value"],
         "remind_from": task["remind_from"] or None,
+        "assignee": task["assignee_id"],
     }
 
 
@@ -965,6 +990,16 @@ def build_edit_modal(task, private_metadata):
         "blocks": [
             {
                 "type": "input",
+                "block_id": "assignee_block",
+                "label": {"type": "plain_text", "text": "Assignee"},
+                "element": {
+                    "type": "users_select",
+                    "action_id": "assignee_select",
+                    "initial_user": task["assignee_id"],
+                },
+            },
+            {
+                "type": "input",
                 "block_id": "description_block",
                 "label": {"type": "plain_text", "text": "Description"},
                 "element": {
@@ -1004,7 +1039,70 @@ def build_edit_modal(task, private_metadata):
     }
 
 
-def announce_new_task(task):
+def resolve_assignee_value(value, respond):
+    """A typed `assignee:` value (mention or @username) -> user id, or None after
+    replying with why not."""
+    match = ASSIGNEE_VALUE_RE.match((value or "").strip())
+    if not match:
+        respond(
+            f"Couldn't read `{value}` as a person. Use `assignee:@person`, picked from the "
+            "mention dropdown."
+        )
+        return None
+    if match.group("user_id"):
+        return match.group("user_id")
+    return resolve_username_or_reply(match.group("username"), respond)
+
+
+def unregistered_warning(assignee_id):
+    """A line warning that assignee_id has no registration channel, or "" if they do."""
+    if get_registration_by_assignee(assignee_id) is not None:
+        return ""
+    return (
+        f"\n⚠️ <@{assignee_id}> isn't registered, so this task won't send reminders or "
+        "appear in weekly reports until an admin runs `/register` for them."
+    )
+
+
+def edit_confirmation_text(task_id, changes):
+    """The editor's confirmation for an edit (typed /edit and the form)."""
+    if not changes:
+        return f"No changes — task #{task_id} already matches what you specified."
+    lines = [f"Task #{task_id} updated:"]
+    lines.extend(format_change(field, old, new) for field, old, new in changes)
+    text = "\n".join(lines)
+    for field, _, new in changes:
+        if field == "assignee":
+            text += unregistered_warning(new)
+    return text
+
+
+def announce_reassignment(task_id, changes, editor_id):
+    """After an edit that changed the assignee: post the task into the new assignee's
+    channel (like a new task, with buttons) and a one-line note into the old one's."""
+    for field, old_assignee, new_assignee in changes:
+        if field != "assignee":
+            continue
+        task = get_task(task_id)
+        heading = f"🔁 Task reassigned to <@{new_assignee}> from <@{old_assignee}> by <@{editor_id}>"
+        announce_new_task(task, heading=heading, label="Reassigned to you")
+        old_registration = get_registration_by_assignee(old_assignee)
+        if old_registration is None:
+            continue
+        try:
+            app.client.chat_postMessage(
+                channel=old_registration["channel_id"],
+                text=(
+                    f'🔁 Task #{task_id} ("{format_description(task["description"])}") was '
+                    f"reassigned to <@{new_assignee}> by <@{editor_id}>."
+                ),
+            )
+        except Exception:
+            logger.exception("Failed to tell %s's channel about reassigned task #%s",
+                             old_assignee, task_id)
+
+
+def announce_new_task(task, heading=None, label="New task"):
     """Post a new task into its assignee's registration channel, with the same Done/Edit
     buttons a reminder has, so they hear about it now rather than at the first
     reminder (which a remind_from date can put days away). Best-effort: a failure is
@@ -1014,18 +1112,19 @@ def announce_new_task(task):
     posted again at the top of the hour — unless reminders haven't started yet."""
     registration = get_registration_by_assignee(task["assignee_id"])
     if registration is None:
-        return  # task_created_text() warns the creator instead
+        return  # the creator's / editor's confirmation warns instead
     now = now_est()
     assignee, creator = task["assignee_id"], task["created_by"]
-    heading = f"🆕 New task for <@{assignee}>"
-    if creator and creator != assignee:
-        heading += f" from <@{creator}>"
+    if heading is None:
+        heading = f"🆕 New task for <@{assignee}>"
+        if creator and creator != assignee:
+            heading += f" from <@{creator}>"
     if task["remind_from"]:
         heading += f" — reminders start {task['remind_from']}"
     try:
         blocks, summary = build_task_block(assignee, task, now.date(), heading=heading)
         app.client.chat_postMessage(
-            channel=registration["channel_id"], text=f"New task: {summary}", blocks=blocks
+            channel=registration["channel_id"], text=f"{label}: {summary}", blocks=blocks
         )
     except Exception:
         logger.exception("Failed to announce new task #%s in %s", task["task_id"],
@@ -1049,12 +1148,7 @@ def task_created_text(task):
         f'"{format_description(task["description"])}" — '
         f"due {task['due_date']} (ET), priority {task['priority']}{reminder_note}"
     )
-    if get_registration_by_assignee(task["assignee_id"]) is None:
-        text += (
-            f"\n⚠️ <@{task['assignee_id']}> isn't registered, so this task won't send "
-            "reminders or appear in weekly reports until an admin runs `/register` for them."
-        )
-    return text
+    return text + unregistered_warning(task["assignee_id"])
 
 
 # slash commands ---------------------------------------------------------------------------
@@ -1590,7 +1684,7 @@ def handle_edit(ack, respond, command, client):
 
         respond(
             "Usage: `/edit <task_id> field:value [field:value ...]` — editable fields: "
-            "description, due, priority, remind_from (or remind; `none` clears it).\n"
+            "description, due, priority, remind_from (or remind; `none` clears it), assignee.\n"
             "Example: `/edit 42 due:2026-08-20 priority:HIGH`\n"
             "Or just `/edit <task_id>` with nothing else to fill out a form instead.\n"
             f"Here's exactly what I received:\n```{text!r}```"
@@ -1602,20 +1696,23 @@ def handle_edit(ack, respond, command, client):
         respond(f"No task #{task_id} found.")
         return
 
+    if "assignee" in fields:
+        if not can_reassign(task, command["user_id"]):
+            respond(REASSIGN_DENIED)
+            return
+        assignee_id = resolve_assignee_value(fields["assignee"], respond)
+        if assignee_id is None:
+            return
+        fields["assignee"] = assignee_id
+
     validated, error_field, error_message = validate_edit_fields(task, fields)
     if error_message:
         respond(error_message)
         return
 
     changes = apply_edit(task_id, task, validated)
-    if not changes:
-        respond(f"No changes — task #{task_id} already matches what you specified.")
-        return
-
-    lines = [f"Task #{task_id} updated:"]
-    lines.extend(format_change(field, old, new) for field, old, new in changes)
-
-    respond("\n".join(lines))
+    respond(edit_confirmation_text(task_id, changes))
+    announce_reassignment(task_id, changes, command["user_id"])
 
 
 @app.view("addtask_modal")
@@ -1702,6 +1799,10 @@ def handle_edit_submission(ack, body, view, client):
         submitted["remind_from"] = None
     elif values["remind_block"]["remind_input"].get("selected_date"):
         submitted["remind_from"] = values["remind_block"]["remind_input"]["selected_date"]
+    # absent from forms opened before the assignee picker existed
+    assignee = values.get("assignee_block", {}).get("assignee_select", {}).get("selected_user")
+    if assignee:
+        submitted["assignee"] = assignee
 
     # Only the fields the person changed in the form are applied — the form submits
     # every field, and writing them all back would revert whatever someone else changed
@@ -1714,9 +1815,11 @@ def handle_edit_submission(ack, body, view, client):
     def as_opened(field, value):
         return _description_fingerprint(value) if field == "description" else value
 
+    # A field missing from `original` (added to the form after it was opened) is
+    # compared against the current row.
     changed = {
         field: value for field, value in submitted.items()
-        if as_opened(field, value) != original.get(field)
+        if as_opened(field, value) != original.get(field, current_fp[field])
     }
 
     # A field the person changed that someone else also changed, to something else,
@@ -1728,10 +1831,14 @@ def handle_edit_submission(ack, body, view, client):
             "Close it and open it again to edit the latest version."
         )
         for field, value in changed.items()
-        if current_fp[field] != original.get(field) and as_opened(field, value) != current_fp[field]
+        if current_fp[field] != original.get(field, current_fp[field])
+        and as_opened(field, value) != current_fp[field]
     }
     if conflicts:
         ack(response_action="errors", errors=conflicts)
+        return
+    if "assignee" in changed and not can_reassign(task, editor_id):
+        ack(response_action="errors", errors={"assignee_block": REASSIGN_DENIED})
         return
 
     raw_fields = {
@@ -1745,15 +1852,8 @@ def handle_edit_submission(ack, body, view, client):
 
     ack()
     changes = apply_edit(task_id, task, validated)
-
-    if not changes:
-        text = f"No changes — task #{task_id} already matched what you specified."
-    else:
-        lines = [f"Task #{task_id} updated:"]
-        lines.extend(format_change(field, old, new) for field, old, new in changes)
-        text = "\n".join(lines)
-
-    notify_user(client, channel_id, editor_id, text)
+    notify_user(client, channel_id, editor_id, edit_confirmation_text(task_id, changes))
+    announce_reassignment(task_id, changes, editor_id)
 
 
 @app.action("mark_done_btn")

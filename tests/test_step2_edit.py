@@ -361,9 +361,9 @@ class ParseEditCommandTests(unittest.TestCase):
         self.assertEqual(self.parse("42 hello there"), (None, None))
 
     def test_rejects_an_unknown_field_name(self):
-        # `status` and `assignee` are real columns but deliberately not editable
+        # `status` is a real column but deliberately not editable (`assignee` became
+        # editable in 1.10.0, M6)
         self.assertEqual(self.parse("42 status:done"), (None, None))
-        self.assertEqual(self.parse("42 assignee:U_BOB"), (None, None))
 
     def test_rejects_garbage_before_the_first_field(self):
         self.assertEqual(self.parse("42 blah due:2026-08-20"), (None, None))

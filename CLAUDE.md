@@ -119,8 +119,12 @@ errors into a reply.
 
 **Task editing** (`/edit <task_id> field:value [field:value ...]`): editable fields are
 `description`, `due`, `priority`, `remind_from` (typed `/edit` also accepts `remind:`, `/addtask`'s
-name for it, through `EDIT_FIELD_ALIASES`); no permission check (anyone can edit any task,
-matching `/done`), and no new DB columns. Parsing is field-name-based — the argument string is
+name for it, through `EDIT_FIELD_ALIASES`) and `assignee`. Anyone can edit any task, matching
+`/done`, except the assignee: only the assignee, the creator or an admin may change it
+(`can_reassign()`). Typed `/edit` resolves an `assignee:` mention or `@username` to a user id
+(`resolve_assignee_value()`) before validation; the form's `assignee_block` is a users_select.
+A reassignment resets `last_reminded_at`, and `announce_reassignment()` posts the task into the
+new assignee's channel and a note into the old one's. Parsing is field-name-based — the argument string is
 split on the known `field:` tokens, so unlike `/addtask` (whose description must be quoted)
 there is no quoting mechanism, and a `description` value containing literal `due:`/`priority:`/
 `remind_from:` text will be misparsed as the start of a new field. Validation and applying the

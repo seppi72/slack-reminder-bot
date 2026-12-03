@@ -115,7 +115,8 @@ has to check the reminder channel to find out.
 ### `/edit <task_id> field:value [field:value ...]`
 
 Changes one or more fields on an existing task without deleting and re-creating
-it. Like `/done`, there's no permission check — anyone can edit any task.
+it. Like `/done`, anyone can edit any task, except that only the assignee, the
+task's creator or an admin can change the assignee.
 
 Editable fields:
 
@@ -124,6 +125,7 @@ Editable fields:
 | `description` | New task text. |
 | `due` | New due date, `YYYY-MM-DD` (Eastern Time). |
 | `priority` | `HIGH`, `MEDIUM`, or `LOW`. |
+| `assignee` | The new person, as `@person` picked from the mention dropdown (or a plain `@username`). The new assignee gets the task posted in their channel with buttons, and the old one's channel gets a one-line note. The reminder clock restarts. |
 | `remind_from` (or `remind`) | New deferred-reminder start date, `YYYY-MM-DD` — see [Deferred reminders](#deferred-reminders-remind). `remind:` is the same name `/addtask` uses. `remind_from:none` (or an empty `remind_from:`) removes it. |
 
 Notes:
@@ -206,7 +208,8 @@ Easier on a phone than typing quoted text and dates:
 - **`/addtask`** with nothing after it opens a form with a person picker, description,
   due date, priority and optional remind date.
 - **`/edit <task_id>`** with nothing after the id opens a form pre-filled with that
-  task. It checks the same rules as typed `/edit`, and shows errors under the field.
+  task, including a person picker for reassigning it. It checks the same rules as
+  typed `/edit`, and shows errors under the field.
   Only the fields you change are saved, so a form left open can't undo someone else's
   edit. If someone else changed the same field while your form was open, it says so
   under that field and asks you to reopen the form.

@@ -9,6 +9,23 @@ bot logs it at startup (`TaskBot vX.Y.Z starting`). Each version has a matching 
 Every version deploys the usual way (pull, then `pm2 restart taskbot`) unless its entry says
 otherwise. Versions with extra deploy steps also have an entry in `HANDOFF.md`.
 
+## 1.10.0
+
+- **M6: a task can be reassigned.** Before, reassigning meant marking the task done and
+  creating a new one, which lost its id and history.
+  - Typed: `/edit 42 assignee:@person` (a picked mention or a plain `@username`).
+  - Edit form: a new person picker at the top, pre-filled with the current assignee.
+  - Only the assignee, the task's creator or an admin may change the assignee
+    (`can_reassign()`). Everyone can still edit the other fields.
+  - The new assignee gets the task posted in their channel with Done/Edit buttons
+    ("🔁 Task reassigned to @new from @old by @editor"). The old assignee's channel gets a
+    one-line note. The reminder clock restarts, and the post to the new channel counts as
+    the first reminder.
+  - Reassigning to someone who isn't registered works, and the confirmation warns about it.
+  - Forms opened before this version, without the picker, still save.
+- Added `tests/test_reassign.py`. One Step 2 parser test pinned `assignee:` as not editable
+  and was updated.
+
 ## 1.9.0
 
 - **M2: the assignee hears about a new task right away.** Before, they heard nothing until
