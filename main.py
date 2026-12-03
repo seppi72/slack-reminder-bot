@@ -18,7 +18,7 @@ from slack_sdk.http_retry.builtin_handlers import RateLimitErrorRetryHandler
 from apscheduler.schedulers.background import BackgroundScheduler
 
 # Bumped once per release; see CHANGELOG.md for what each version changed.
-__version__ = "1.15.3"
+__version__ = "1.16.0"
 
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger("task-bot")
@@ -2721,11 +2721,16 @@ def send_weekly_reports():
         logger.info("No registered members, skipping weekly report.")
         return
 
-    sent, failed = 0, []
+    sent, failed, skipped = 0, [], 0
 
     for reg in registrations:
         assignee_id = reg["assignee_id"]
         assignee_tasks = grouped.get(assignee_id, [])
+        if not assignee_tasks:
+            # Nothing completed this week and nothing open or pending: a report of four
+            # "none"s is just noise in their channel.
+            skipped += 1
+            continue
 
         try:
             messages = build_weekly_report_messages(assignee_tasks, window_start, now.date())
@@ -2744,7 +2749,9 @@ def send_weekly_reports():
             logger.exception("Failed to post weekly report to channel %s", reg["channel_id"])
             failed.append(assignee_id)
 
-    logger.info("Weekly report sent to %d channel(s).", sent)
+    logger.info(
+        "Weekly report sent to %d channel(s); skipped %d with nothing to report.", sent, skipped
+    )
     if failed:
         logger.warning("Weekly report failed for assignee(s): %s", ", ".join(failed))
 

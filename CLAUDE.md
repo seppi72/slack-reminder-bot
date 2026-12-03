@@ -208,7 +208,9 @@ double-remind the tasks that already posted or block the ones after it.
 
 **Weekly report** (`send_weekly_reports`, scheduled Fridays 6pm ET): one message per registered
 person in their own channel, split into completed-this-week / backlog-overdue / still-to-do, plus
-a Pending section (only when something is pending) whose tasks are list items with buttons.
+a Pending section (only when something is pending) whose tasks are list items with buttons. A
+person with no tasks in the report's query (nothing done this week, nothing open or pending)
+is skipped entirely.
 
 **Task buttons**: `task_buttons()` gives Done / Pending-or-Resume / Edit for one active task.
 Reminders put them in an actions row `task_actions_<id>`, and a press replaces the whole

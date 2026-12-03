@@ -222,6 +222,8 @@ class ReportWindowTests(SendWeeklyReportsTests):
         self.assertIn("Aug 07, 6pm to Aug 14", text)
 
     def test_title_shows_the_window(self):
+        # needs something to report: an empty report is skipped (v1.16.0)
+        main.add_task("open-task", ALICE, "2026-08-30", "MEDIUM", CREATOR)
         text = self.report_text()
         self.assertIn("Aug 07, 6pm to Aug 14", text)
 

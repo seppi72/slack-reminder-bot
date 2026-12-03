@@ -351,6 +351,9 @@ own channel with three sections, plus a fourth when something is pending:
   task. Pressing one updates just that line of the report. This section only
   appears when something is pending.
 
+Someone with nothing in any section (nothing completed this week, nothing open
+or pending) gets no report that week, rather than a message of "none"s.
+
 No `@mentions` — it's posted straight into their own private channel, so
 there's nothing to tag.
 
@@ -425,9 +428,3 @@ are in `HANDOFF.md`.
   the bot and users just see "command not found" against perfectly working
   deployed code. Nothing to do with scopes — see
   [Registering new slash commands](#registering-new-slash-commands).
-
-## Open items
-
-- Fill in real values for `TEAM_LEADER_IDS` and `OWNER_ID` in `.env`.
-- Decide whether the weekly report should skip people with nothing in any of
-  the three sections, instead of sending a mostly-empty report.

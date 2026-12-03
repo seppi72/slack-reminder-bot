@@ -9,6 +9,17 @@ bot logs it at startup (`TaskBot vX.Y.Z starting`). Each version has a matching 
 Every version deploys the usual way (pull, then `pm2 restart slack-reminder-bot`) unless its entry says
 otherwise. Versions with extra deploy steps also have an entry in `HANDOFF.md`.
 
+## 1.16.0
+
+- **Empty weekly reports are skipped.** Behavior change. Someone with nothing completed
+  this week and nothing open or pending used to get a report of four "none"s. Now they get
+  no report that week. Everyone else's report is unchanged, and the log line says how many
+  were skipped.
+- The readme's "Open items" section is gone: the admin IDs are set in production, this
+  version settles the weekly-report question, and 1.15.3 removed `REMINDER_CHANNEL_ID`.
+- Added `tests/test_weekly_report_skip.py`. One window test now seeds a task so it still
+  gets a report to check.
+
 ## 1.15.3
 
 - **Removed `REMINDER_CHANNEL_ID`.** It was left over from before per-person channels and
