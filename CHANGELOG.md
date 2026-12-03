@@ -9,6 +9,20 @@ bot logs it at startup (`TaskBot vX.Y.Z starting`). Each version has a matching 
 Every version deploys the usual way (pull, then `pm2 restart taskbot`) unless its entry says
 otherwise. Versions with extra deploy steps also have an entry in `HANDOFF.md`.
 
+## 1.11.0
+
+- **M4: `/cancel <task_id>`.** Marking a task done was the only way to get rid of one, which
+  inflated "Completed this week". `/cancel` sets the status to `cancelled` (`cancel_task()`).
+  - A cancelled task never reminds, is left out of the weekly report, and can't be marked
+    done. `/done` and the Done button now say "was cancelled" instead of "already marked
+    done" for one (`closed_task_text()`).
+  - Only the assignee, the creator or an admin can cancel (`can_cancel()`).
+  - The assignee and creator, whichever didn't run it, get a DM, like `/done`.
+  - Atomic like `mark_done()`: of two racing closes, exactly one wins.
+- **Needs a one-time Slack config step:** register `/cancel` as a slash command. See
+  `HANDOFF.md`.
+- Added `tests/test_cancel.py`.
+
 ## 1.10.0
 
 - **M6: a task can be reassigned.** Before, reassigning meant marking the task done and

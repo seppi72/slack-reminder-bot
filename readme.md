@@ -50,28 +50,34 @@ instead of one noisy shared channel.
 
 `chat:write`, `users:read`, `users:read.email`, `commands`, `channels:manage`,
 `groups:write`. `/freechannel` additionally needs `channels:read` and
-`groups:read`. `/edit` needs no additional scopes — but it does need the
-one-time registration step below.
+`groups:read`. `/edit` and `/cancel` need no additional scopes — but each needs
+the one-time registration step below.
 
-### Registering the `/edit` slash command
+### Registering new slash commands
 
 **This is a manual, one-time Slack-admin action, and `git pull` + `pm2 restart`
 does not do it for you.** A brand-new slash command has to exist in the Slack
 app's own configuration before Slack will route it to the bot — until then
-`/edit` just isn't a command as far as Slack is concerned, no matter what the
-deployed code does. This is completely separate from bot token scopes; `/edit`
-requires no new ones.
+it just isn't a command as far as Slack is concerned, no matter what the
+deployed code does. This is completely separate from bot token scopes; none of
+these commands need new ones.
+
+Commands added after the original five, each needing this step once:
+
+| Command | Added in | Usage hint |
+|---|---|---|
+| `/edit` | Step 2 | `/edit <task_id> field:value [field:value ...]` |
+| `/cancel` | v1.11.0 | `/cancel <task_id>` |
 
 1. Go to [api.slack.com/apps](https://api.slack.com/apps) and open this app.
 2. **Slash Commands** → **Create New Command**.
-3. Command: `/edit`. Point it at this same app (Socket Mode means there's no
-   request URL to fill in — if the field is required, any placeholder URL works,
-   since Socket Mode delivers the payload over the existing connection).
-4. Give it a short description and usage hint, e.g.
-   `/edit <task_id> field:value [field:value ...]`, then save.
+3. Command: for example `/cancel`. Point it at this same app (Socket Mode means
+   there's no request URL to fill in — if the field is required, any placeholder
+   URL works, since Socket Mode delivers the payload over the existing connection).
+4. Give it a short description and the usage hint from the table, then save.
 5. If Slack prompts to reinstall the app to the workspace, do so.
 
-Existing commands (`/addtask`, `/done`, `/register`, `/unregister`,
+The original commands (`/addtask`, `/done`, `/register`, `/unregister`,
 `/freechannel`) are already registered and don't need this.
 
 ## Commands
@@ -111,6 +117,15 @@ Examples:
 Marks a task done and confirms in the channel it was run in. DMs the assignee
 and the task's creator (whichever of the two didn't run the command) so nobody
 has to check the reminder channel to find out.
+
+### `/cancel <task_id>`
+
+For a task that's no longer needed. The task stops reminding and is left out of
+the weekly report entirely, instead of counting as "completed" the way `/done`
+would. Only the assignee, the task's creator or an admin can cancel a task. The
+assignee and creator (whichever didn't run it) get a DM. Needs registering in
+the Slack app config once (see
+[Registering new slash commands](#registering-new-slash-commands)).
 
 ### `/edit <task_id> field:value [field:value ...]`
 
@@ -165,7 +180,7 @@ of the old MEDIUM/LOW interval.
 
 **`/edit` needs no new bot scopes, but it does need to be registered as a slash
 command in the Slack app config before Slack will route it to the bot at all** —
-see [Registering the `/edit` slash command](#registering-the-edit-slash-command).
+see [Registering new slash commands](#registering-new-slash-commands).
 
 ### `/register @person channel-name` or `/register email@company.com channel-name`
 
@@ -359,7 +374,7 @@ are in `HANDOFF.md`.
   also has to be created in the Slack app config, or Slack never routes it to
   the bot and users just see "command not found" against perfectly working
   deployed code. Nothing to do with scopes — see
-  [Registering the `/edit` slash command](#registering-the-edit-slash-command).
+  [Registering new slash commands](#registering-new-slash-commands).
 
 ## Open items
 

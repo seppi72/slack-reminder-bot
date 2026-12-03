@@ -106,6 +106,11 @@ warns about it. For a registered assignee, `announce_new_task()` posts the task 
 channel at creation (best-effort; it stamps `last_reminded_at` unless `remind_from` is still in
 the future).
 
+**Task status**: `open`, `done` or `cancelled`. Only `open` tasks remind. `mark_done()` and
+`cancel_task()` both update `... AND status = 'open'`, so exactly one of two racing closes wins;
+the loser replies with `closed_task_text()`. `/cancel` is limited like reassigning
+(`can_cancel()`), and cancelled tasks are left out of the weekly report entirely.
+
 **Command parsing**: slash commands are parsed with hand-written regexes rather than Slack's
 structured input — `MENTION_RE`/`REST_RE` for `/addtask`, `REGISTER_RE`/`PERSON_TOKEN_RE` for
 `/register`, etc. A person reference can be a real Slack mention, a plain `@username`, or an

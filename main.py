@@ -17,7 +17,7 @@ from slack_sdk.http_retry.builtin_handlers import RateLimitErrorRetryHandler
 from apscheduler.schedulers.background import BackgroundScheduler
 
 # Bumped once per release; see CHANGELOG.md for what each version changed.
-__version__ = "1.10.0"
+__version__ = "1.11.0"
 
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger("task-bot")
@@ -525,7 +525,7 @@ def init_db():
             description TEXT NOT NULL,
             assignee_id TEXT NOT NULL,
             due_date TEXT NOT NULL,      -- 'YYYY-MM-DD', Eastern Time
-            status TEXT NOT NULL DEFAULT 'open',      -- open | done
+            status TEXT NOT NULL DEFAULT 'open',      -- open | done | cancelled
             priority TEXT NOT NULL DEFAULT 'MEDIUM',  -- HIGH | MEDIUM | LOW
             created_by TEXT NOT NULL,
             completed_at TEXT,             -- ISO timestamp (Eastern Time), set when marked done
@@ -671,6 +671,28 @@ def mark_done(task_id):
     updated = cur.rowcount
     conn.close()
     return updated > 0
+
+
+def cancel_task(task_id):
+    """Cancel an open task. Like mark_done(), the `AND status = 'open'` makes it atomic:
+    of two concurrent cancels (or a cancel racing a Done), exactly one wins. A cancelled
+    task never reminds and is left out of reports."""
+    conn = get_conn()
+    cur = conn.execute(
+        "UPDATE tasks SET status = 'cancelled' WHERE task_id = ? AND status = 'open'",
+        (task_id,),
+    )
+    conn.commit()
+    updated = cur.rowcount
+    conn.close()
+    return updated > 0
+
+
+def closed_task_text(task):
+    """Why a task that's no longer open can't be closed again (done / cancelled)."""
+    if task["status"] == "cancelled":
+        return f"Task #{task['task_id']} was cancelled."
+    return f"Task #{task['task_id']} is already marked done."
 
 
 def update_task(task_id, updates):
@@ -1620,17 +1642,17 @@ def notify_user(client, channel_id, user_id, text):
         logger.exception("Failed to DM %s", user_id)
 
 
-def notify_done(client, task, actor_id):
-    """DM the assignee and creator that a task was marked done, skipping whichever of
-    them triggered the action themselves. Shared by /done and the reminder message's
-    Done button."""
+def notify_done(client, task, actor_id, what="was marked done"):
+    """DM the assignee and creator that something happened to a task ("was marked
+    done", "was cancelled by @x"), skipping whichever of them did it themselves. Shared
+    by /done, the reminder message's Done button and /cancel."""
     notify_ids = {task["assignee_id"], task["created_by"]}
     notify_ids.discard(actor_id)
     for user_id in notify_ids:
         try:
             client.chat_postMessage(
                 channel=user_id,
-                text=f'Task #{task["task_id"]} ("{format_description(task["description"])}") was marked done.',
+                text=f'Task #{task["task_id"]} ("{format_description(task["description"])}") {what}.',
             )
         except Exception:
             logger.exception("Failed to DM %s about task #%s", user_id, task["task_id"])
@@ -1653,12 +1675,44 @@ def handle_done(ack, respond, command, client):
     # mark_done()'s `AND status = 'open'` is the atomic guard: the check above only gives
     # the friendlier message, and two concurrent /done calls can both pass it. Whoever
     # loses the UPDATE must not confirm or notify a second time.
-    if task["status"] == "done" or not mark_done(task_id):
-        respond(f"Task #{task_id} is already marked done.")
+    if task["status"] != "open" or not mark_done(task_id):
+        respond(closed_task_text(get_task(task_id)))
         return
 
     respond(f'Task #{task_id} ("{format_description(task["description"])}") marked done.')
     notify_done(client, task, command["user_id"])
+
+
+def can_cancel(task, user_id):
+    """Cancelling removes a task from everyone's view, so it's limited like
+    reassigning: the assignee, the creator or an admin."""
+    return can_reassign(task, user_id)
+
+
+@app.command("/cancel")
+def handle_cancel(ack, respond, command, client):
+    ack()
+    task_id = parse_task_id(command.get("text", ""))
+    if task_id is None:
+        respond(
+            "Usage: `/cancel <task_id>` — for a task that's no longer needed. Unlike "
+            "`/done`, it won't count as completed in the weekly report."
+        )
+        return
+
+    task = get_task(task_id)
+    if task is None:
+        respond(f"No task #{task_id} found.")
+        return
+    if not can_cancel(task, command["user_id"]):
+        respond("Only the assignee, the person who created the task, or an admin can cancel it.")
+        return
+    if task["status"] != "open" or not cancel_task(task_id):
+        respond(closed_task_text(get_task(task_id)))
+        return
+
+    respond(f'Task #{task_id} ("{format_description(task["description"])}") cancelled.')
+    notify_done(client, task, command["user_id"], what=f"was cancelled by <@{command['user_id']}>")
 
 
 @app.command("/edit")
@@ -1872,8 +1926,8 @@ def handle_mark_done_action(ack, body, client):
     # A double-tap (common on mobile) runs this handler twice concurrently; both calls
     # can pass the status check, but only one wins mark_done()'s atomic UPDATE. The loser
     # stops here instead of sending a second round of "marked done" DMs.
-    if task["status"] == "done" or not mark_done(task_id):
-        notify_user(client, channel_id, actor_id, f"Task #{task_id} is already marked done.")
+    if task["status"] != "open" or not mark_done(task_id):
+        notify_user(client, channel_id, actor_id, closed_task_text(get_task(task_id)))
         return
 
     # Replace the reminder message in place with a static, button-free confirmation so

@@ -331,3 +331,35 @@ channels.
 **Rollback**
 
 Check out the previous version and restart. Nothing is stored.
+
+## v1.11.0: /cancel
+
+**What changed**
+
+New slash command `/cancel <task_id>`. It sets the task's status to `cancelled`. A
+cancelled task never reminds, can't be marked done, and is left out of the weekly report.
+Only the assignee, the creator or an admin can cancel. No database columns were added;
+`status` just gets a new value.
+
+**Why**
+
+Marking a task done was the only way to get rid of one, which inflated "Completed this
+week".
+
+**How to test before deploying to the droplet**
+
+`tests/test_cancel.py`.
+
+**Deploy steps**
+
+1. **Register the command first.** At [api.slack.com/apps](https://api.slack.com/apps), open
+   this app, then **Slash Commands** → **Create New Command**: `/cancel`, usage hint
+   `/cancel <task_id>`. No new scopes. Reinstall the app if Slack asks.
+2. Pull, then `pm2 restart taskbot`.
+3. Create a throwaway task, `/cancel` it, and check it's gone from the next reminders.
+
+**Rollback**
+
+Check out the previous version and restart. Older code ignores `cancelled` rows for
+reminders and reports, because it only selects `open` and `done`. The command can stay
+registered; Slack will show an error for it until the code is redeployed.
