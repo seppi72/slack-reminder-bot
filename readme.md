@@ -431,5 +431,3 @@ are in `HANDOFF.md`.
 - Fill in real values for `TEAM_LEADER_IDS` and `OWNER_ID` in `.env`.
 - Decide whether the weekly report should skip people with nothing in any of
   the three sections, instead of sending a mostly-empty report.
-- `REMINDER_CHANNEL_ID` is a leftover from before per-person channels existed;
-  currently unused, kept around in case an admin/log channel is wanted later.

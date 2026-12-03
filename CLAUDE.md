@@ -45,7 +45,6 @@ SLACK_BOT_TOKEN=xoxb-...
 SLACK_APP_TOKEN=xapp-...
 TEAM_LEADER_IDS=U0123ABCD,U0456EFGH   # comma-separated
 OWNER_ID=U0789IJKL
-REMINDER_CHANNEL_ID=                  # optional, currently unused
 ```
 
 Required Slack bot scopes: `chat:write`, `users:read`, `users:read.email`, `commands`,

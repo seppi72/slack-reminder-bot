@@ -18,7 +18,7 @@ from slack_sdk.http_retry.builtin_handlers import RateLimitErrorRetryHandler
 from apscheduler.schedulers.background import BackgroundScheduler
 
 # Bumped once per release; see CHANGELOG.md for what each version changed.
-__version__ = "1.15.2"
+__version__ = "1.15.3"
 
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger("task-bot")
@@ -34,9 +34,6 @@ load_dotenv()
 # main.py in .env (see .env.example).
 # ---------------------------------------------------------------------------
 
-REMINDER_CHANNEL_ID = os.environ.get("REMINDER_CHANNEL_ID", "")  # hardcoded channel ID —
-                                     # no longer used for reminders, kept around in case
-                                     # you want an admin/log channel later
 DB_PATH = os.path.join(os.path.dirname(__file__), "tasks.db")
 
 # fixed team leaders who get added to every per-person registration channel.

@@ -9,6 +9,13 @@ bot logs it at startup (`TaskBot vX.Y.Z starting`). Each version has a matching 
 Every version deploys the usual way (pull, then `pm2 restart slack-reminder-bot`) unless its entry says
 otherwise. Versions with extra deploy steps also have an entry in `HANDOFF.md`.
 
+## 1.15.3
+
+- **Removed `REMINDER_CHANNEL_ID`.** It was left over from before per-person channels and
+  nothing has read it since. It's gone from `main.py`, `.env.example`, `CLAUDE.md` and the
+  readme. A `REMINDER_CHANNEL_ID=` line still in a deployed `.env` is harmless and can be
+  deleted whenever convenient.
+
 ## 1.15.2
 
 - **E4: reminders post to several channels at once.** The 1.1 s pacing sleep is per
