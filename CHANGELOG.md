@@ -9,6 +9,20 @@ bot logs it at startup (`TaskBot vX.Y.Z starting`). Each version has a matching 
 Every version deploys the usual way (pull, then `pm2 restart taskbot`) unless its entry says
 otherwise. Versions with extra deploy steps also have an entry in `HANDOFF.md`.
 
+## 1.15.0
+
+- **App Home tab.** Clicking TaskBot in the Slack sidebar and opening **Home** shows your
+  own open and pending tasks with Done, Pending or Resume, and Edit buttons, so a pending
+  task can be finished without typing or scrolling.
+  - The tab is published on `app_home_opened` (`publish_home()`, `build_home_view()`) and
+    reuses the `/tasks` list (`build_tasks_list(..., kind="home")`).
+  - A button pressed in the tab republishes it with `views.publish`. Replies that would
+    have been ephemeral go by DM, since the tab has no channel.
+  - The Edit button no longer assumes it was pressed inside a channel.
+- **Needs one-time Slack config:** turn on the Home tab and the `app_home_opened` bot event.
+  No new scopes. See `HANDOFF.md`.
+- Added `tests/test_app_home.py`. The test harness now records `@app.event` handlers.
+
 ## 1.14.0
 
 - **M12: daily database backups.** `tasks.db` was the only copy of all state.

@@ -42,7 +42,13 @@ instead of one noisy shared channel.
    [api.slack.com/apps](https://api.slack.com/apps). No Request URL is needed under Socket
    Mode. The forms and the reminder buttons don't work without it. See
    [Forms and buttons](#forms-and-buttons).
-4. Run with `python main.py` (or under PM2 for production — `pm2 start main.py
+4. Turn on the **Home tab**, for TaskBot's per-person task list in the sidebar. At
+   [api.slack.com/apps](https://api.slack.com/apps):
+   - **App Home** → **Show Tabs** → turn on **Home Tab**.
+   - **Event Subscriptions** → turn on **Enable Events** (no Request URL is needed
+     under Socket Mode) → **Subscribe to bot events** → add `app_home_opened` → save.
+   - Reinstall the app if Slack asks. No new scopes are needed.
+5. Run with `python main.py` (or under PM2 for production — `pm2 start main.py
    --interpreter python3 --name taskbot`). It connects over Socket Mode, so no
    public URL or inbound webhook is needed.
 
@@ -250,8 +256,12 @@ Easier on a phone than typing quoted text and dates:
   changes to show it's on pending, with ✅ Done, ▶️ Resume and ✏️ Edit buttons.
   **▶️ Resume** puts it back on its normal reminders from the next hourly run. A
   pending task can still be marked done, cancelled or edited at any time.
-- To finish a pending task without scrolling back to its reminder, run `/tasks`, or
-  use the buttons in the **Pending** section of the weekly report.
+- To finish a pending task without scrolling back to its reminder, open TaskBot's
+  **Home** tab, run `/tasks`, or use the buttons in the **Pending** section of the
+  weekly report.
+- **Home tab:** click TaskBot in the Slack sidebar, then **Home**, to see your own
+  open and pending tasks with the same buttons. Pressing one refreshes the tab. It
+  needs the one-time App Home setup in [Setup](#setup).
 
 Form confirmations come back as a private message in the channel where you ran the
 command, or as a DM from the bot if it can't post there. These need **Interactivity &

@@ -212,7 +212,10 @@ message. Lists (the report's Pending section, `/tasks`) use `build_task_list_ite
 `item_<id>` plus actions `item_actions_<id>`. A press in the report swaps only that item
 (`replace_list_item()`), so the rest of the message survives. `/tasks` (`build_tasks_list()`) is
 ephemeral, which `chat.update` can't edit, so its items use `tasks_<id>`/`tasks_actions_<id>` and
-a press re-renders the whole list through `respond(replace_original=True)`. The handlers tell the two apart by
+a press re-renders the whole list through `respond(replace_original=True)`. The App Home tab
+(`app_home_opened` → `publish_home()`) shows the same list for the viewer, with `home_` item ids;
+a press there republishes the tab with `views.publish`. It needs the Home tab and the
+`app_home_opened` bot event turned on in the app config, but no scopes. The handlers tell the two apart by
 the pressed block's id (`task_action_context()`).
 "This week" means since the previous report (the scheduled slot one week before the latest
 one, `latest_report_slot(now) - 7 days`, i.e. last Friday 6pm), not since Monday — a Monday

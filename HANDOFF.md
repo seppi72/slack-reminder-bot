@@ -426,3 +426,39 @@ deletes all but the newest 14 copies. `backups/` is git-ignored.
 **Rollback**
 
 Check out the previous version and restart. The `backups/` folder can stay or be deleted.
+
+## v1.15.0: App Home tab
+
+**What changed**
+
+TaskBot now has a Home tab. Clicking TaskBot in the Slack sidebar and opening **Home**
+shows the viewer's own open and pending tasks, each with Done, Pending or Resume, and
+Edit buttons. Pressing a button refreshes the tab. Edits started from the tab confirm by
+DM, since the tab isn't a channel.
+
+**Why**
+
+So a pending task, which no longer posts reminders, can be marked done without typing
+anything or scrolling back to its old reminder.
+
+**How to test before deploying to the droplet**
+
+`tests/test_app_home.py`.
+
+**Deploy steps**
+
+1. **Slack app config, once, at [api.slack.com/apps](https://api.slack.com/apps):**
+   - **App Home** → **Show Tabs** → turn on **Home Tab**.
+   - **Event Subscriptions** → turn on **Enable Events**. Socket Mode needs no Request
+     URL. Under **Subscribe to bot events**, add `app_home_opened`, then save.
+   - Reinstall the app if Slack asks. No new scopes are needed.
+2. Pull, then `pm2 restart taskbot`.
+3. Open TaskBot's Home tab, check your tasks are listed, and press a button.
+
+Without step 1 the tab stays empty ("This is the very beginning of your direct message
+history") or is hidden. Nothing else is affected.
+
+**Rollback**
+
+Check out the previous version and restart. The tab shows its last published content until
+the config is turned off again. Nothing is stored.

@@ -1,7 +1,7 @@
 """Shared test harness: import main.py without Slack, and get at its real handlers.
 
 main.py builds a `slack_bolt.App` at import time and registers every handler with a
-decorator (`@app.command`, `@app.view`, `@app.action`). Patching `App` with a plain
+decorator (`@app.command`, `@app.view`, `@app.action`, `@app.event`). Patching `App` with a plain
 MagicMock is enough to import it, but then each decorator returns a mock and
 `main.handle_edit` etc. are mocks rather than the functions under test. RecordingApp
 keeps every decorated function in REGISTRY and hands the function straight back.
@@ -24,7 +24,7 @@ os.environ["SLACK_BOT_TOKEN"] = "xoxb-test-token-not-real"
 os.environ["SLACK_APP_TOKEN"] = "xapp-test-token-not-real"
 
 # (kind, name) -> function, e.g. ("command", "/edit"), ("view", "addtask_modal"),
-# ("action", "mark_done_btn").
+# ("action", "mark_done_btn"), ("event", "app_home_opened").
 REGISTRY = {}
 
 
@@ -49,6 +49,9 @@ class RecordingApp:
 
     def action(self, name):
         return self._recorder("action", name)
+
+    def event(self, name):
+        return self._recorder("event", name)
 
     def error(self, func):
         # used bare, as @app.error

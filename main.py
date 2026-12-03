@@ -17,7 +17,7 @@ from slack_sdk.http_retry.builtin_handlers import RateLimitErrorRetryHandler
 from apscheduler.schedulers.background import BackgroundScheduler
 
 # Bumped once per release; see CHANGELOG.md for what each version changed.
-__version__ = "1.14.0"
+__version__ = "1.15.0"
 
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger("task-bot")
@@ -1753,10 +1753,11 @@ def _task_list_line(task, today_date):
     return line
 
 
-def build_tasks_list(assignee_id, viewer_id):
+def build_tasks_list(assignee_id, viewer_id, kind="tasks"):
     """The /tasks reply for one person: (text, blocks). Open tasks first, most urgent
     first, then pending ones, each with its buttons. Rows that can't be read are left
-    out, like everywhere else."""
+    out, like everywhere else. `kind` is the list items' block-id prefix: "tasks" for
+    the /tasks reply, "home" for the App Home tab."""
     today = now_est().date()
     who = "Your" if assignee_id == viewer_id else f"<@{assignee_id}>'s"
     open_items, pending_items = [], []
@@ -1790,7 +1791,7 @@ def build_tasks_list(assignee_id, viewer_id):
             continue
         blocks.append({"type": "section", "text": {"type": "mrkdwn", "text": heading}})
         for _, task, line in items:
-            blocks.extend(build_task_list_item(task, line, kind="tasks"))
+            blocks.extend(build_task_list_item(task, line, kind=kind))
     if hidden:
         blocks.append({"type": "context", "elements": [{"type": "mrkdwn", "text": (
             f"…and {hidden} more not shown. Finish or cancel some to see the rest."
@@ -1812,6 +1813,29 @@ def handle_tasks(ack, respond, command):
             return
     list_text, blocks = build_tasks_list(assignee_id, command["user_id"])
     respond(text=list_text, blocks=blocks)
+
+
+def build_home_view(user_id):
+    """TaskBot's App Home tab for user_id: their own open and pending tasks with buttons,
+    always one click away in the sidebar."""
+    _, blocks = build_tasks_list(user_id, user_id, kind="home")
+    blocks.append({"type": "context", "elements": [{"type": "mrkdwn", "text": (
+        f"Updated {format_report_time(now_est())} ET. Open this tab again to refresh. "
+        "`/tasks @person` shows someone else's."
+    )}]})
+    return {"type": "home", "blocks": blocks}
+
+
+def publish_home(client, user_id):
+    client.views_publish(user_id=user_id, view=build_home_view(user_id))
+
+
+@app.event("app_home_opened")
+def handle_app_home_opened(event, client):
+    # the same event fires for the Messages tab; only the Home tab has a view to publish
+    if event.get("tab") != "home":
+        return
+    publish_home(client, event["user"])
 
 
 def can_cancel(task, user_id):
@@ -2054,15 +2078,19 @@ def task_action_context(body):
         "message_blocks": message.get("blocks"),
         "in_list": (action.get("block_id") or "").startswith(LIST_ACTIONS_PREFIX),
         "in_tasks_list": (action.get("block_id") or "").startswith(TASKS_LIST_ACTIONS_PREFIX),
+        "in_home": (body.get("view") or {}).get("type") == "home",
     }
 
 
 def update_task_message(client, ctx, respond, task, reminder_text, reminder_blocks, list_blocks):
     """After a button changed a task, update the message it was pressed in, so a stale
     button can't be pressed again: a reminder is replaced whole, a report item just has
-    its own blocks swapped, and a /tasks list is re-rendered. Best-effort."""
+    its own blocks swapped, and a /tasks list or the Home tab is re-rendered.
+    Best-effort."""
     try:
-        if ctx["in_tasks_list"]:
+        if ctx["in_home"]:
+            publish_home(client, ctx["actor_id"])
+        elif ctx["in_tasks_list"]:
             text, blocks = build_tasks_list(task["assignee_id"], ctx["actor_id"])
             respond(replace_original=True, text=text, blocks=blocks)
         elif ctx["in_list"]:
@@ -2181,11 +2209,12 @@ def handle_resume_action(ack, body, client, respond=None):
 @app.action("edit_task_btn")
 def handle_edit_action(ack, body, client):
     ack()
-    task_id = int(body["actions"][0]["value"])
+    task_id = parse_task_id(body["actions"][0]["value"])
     actor_id = body["user"]["id"]
-    channel_id = body["channel"]["id"]
+    # None in the App Home tab, which isn't a channel: confirmations then go by DM
+    channel_id = (body.get("channel") or {}).get("id")
 
-    task = get_task(task_id)
+    task = get_task(task_id) if task_id is not None else None
     if task is None:
         notify_user(client, channel_id, actor_id, f"No task #{task_id} found.")
         return
