@@ -146,8 +146,12 @@ are additive. Modal submissions are handled by `@app.view("addtask_modal")` and
 `@app.view("edit_task_modal")`; the edit one calls the same `validate_edit_fields()`/
 `apply_edit()` functions the typed `/edit` uses, so there's exactly one rulebook for what's a
 valid edit — a modal field error surfaces inline via `ack(response_action="errors", ...)`
-rather than a chat reply. Both modals carry the invoking channel (and, for edits, the task id)
-through `private_metadata` as JSON, since a view submission payload has no `channel_id` of its
+rather than a chat reply. The edit modal submits every field, but `handle_edit_submission()` only
+applies those that differ from what the form opened with (`edit_form_values()`; the
+description is compared by SHA-256 fingerprint, because `private_metadata` is capped at 3000
+characters). A changed field that someone else also changed to a different value since the
+form opened is refused inline. Open every edit modal with `edit_modal_metadata()`. Both modals carry the invoking channel (and, for edits, the task id and the values the form
+opened with, from `edit_modal_metadata()`) through `private_metadata` as JSON, since a view submission payload has no `channel_id` of its
 own; the confirmation posts back as a `chat_postEphemeral` into that channel, falling back to
 a bot DM (`notify_user()`) when that channel is a DM or one the bot isn't in. Every reminder
 message (`build_task_block()`) also gets a "✅ Done" / "✏️ Edit" actions row — `mark_done_btn`

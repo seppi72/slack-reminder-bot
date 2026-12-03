@@ -288,7 +288,10 @@ class OpeningModalsTests(ModalTestBase):
 
         view = self.client.views_open.call_args.kwargs["view"]
         self.assertEqual(view["callback_id"], "edit_task_modal")
-        self.assertEqual(json.loads(view["private_metadata"]), {"task_id": task_id, "channel_id": CHANNEL})
+        metadata = json.loads(view["private_metadata"])
+        self.assertEqual(metadata["task_id"], task_id)
+        self.assertEqual(metadata["channel_id"], CHANNEL)
+        self.assertIn("original", metadata)  # the values the form opened with (M11)
 
     def test_edit_button_for_a_missing_task_says_so_and_opens_nothing(self):
         self.handler("action", "edit_task_btn")(mock.Mock(), {

@@ -2,6 +2,7 @@ import os
 import re
 import json
 import time
+import hashlib
 import sqlite3
 import logging
 from dotenv import load_dotenv
@@ -16,7 +17,7 @@ from slack_sdk.http_retry.builtin_handlers import RateLimitErrorRetryHandler
 from apscheduler.schedulers.background import BackgroundScheduler
 
 # Bumped once per release; see CHANGELOG.md for what each version changed.
-__version__ = "1.5.0"
+__version__ = "1.6.0"
 
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger("task-bot")
@@ -880,6 +881,32 @@ def build_addtask_modal(private_metadata):
     }
 
 
+def _description_fingerprint(description):
+    """A short stand-in for a description inside private_metadata, which Slack caps at
+    3000 characters — too small to carry a long description itself."""
+    return hashlib.sha256((description or "").encode("utf-8")).hexdigest()
+
+
+def edit_form_values(task):
+    """The values the edit modal shows for `task`, per /edit field name — what
+    build_edit_modal() pre-fills, and so what the person saw when they opened it."""
+    return {
+        "description": task["description"],
+        "due": task["due_date"],
+        "priority": _option_for_priority(task["priority"])["value"],
+        "remind_from": task["remind_from"] or None,
+    }
+
+
+def edit_modal_metadata(task, channel_id):
+    """private_metadata for the edit modal: which task and channel, plus the values it
+    was opened with, so the submission can tell which fields the person actually
+    changed (see handle_edit_submission)."""
+    original = edit_form_values(task)
+    original["description"] = _description_fingerprint(original["description"])
+    return json.dumps({"task_id": task["task_id"], "channel_id": channel_id, "original": original})
+
+
 REMIND_CLEAR_OPTION = {
     "text": {"type": "plain_text", "text": "Remove it — remind on the normal schedule"},
     "value": "clear",
@@ -1487,10 +1514,7 @@ def handle_edit(ack, respond, command, client):
                 return
             client.views_open(
                 trigger_id=command["trigger_id"],
-                view=build_edit_modal(task, json.dumps({
-                    "task_id": task["task_id"],
-                    "channel_id": command["channel_id"],
-                })),
+                view=build_edit_modal(task, edit_modal_metadata(task, command["channel_id"])),
             )
             return
 
@@ -1584,30 +1608,67 @@ def handle_edit_submission(ack, body, view, client):
         return
 
     values = view["state"]["values"]
-    raw_fields = {
-        "description": values["description_block"]["description_input"]["value"],
-        "due": values["due_block"]["due_input"]["selected_date"],
+    description = values["description_block"]["description_input"]["value"]
+    due = values["due_block"]["due_input"]["selected_date"]
+
+    if not description or not description.strip():
+        ack(response_action="errors", errors={"description_block": "The description can't be empty."})
+        return
+    if not due:
+        ack(response_action="errors", errors={"due_block": "Pick a due date."})
+        return
+
+    submitted = {
+        "description": normalize_description(description).strip(),
+        "due": due,
         "priority": values["priority_block"]["priority_select"]["selected_option"]["value"],
-        "remind_from": values["remind_block"]["remind_input"].get("selected_date"),
     }
-    # remind_from is optional in the modal — an unset date picker means "leave
-    # unchanged", the same as simply not supplying remind_from: to the typed command.
-    # The "Clear remind date" checkbox clears it, whatever the picker says.
+    # remind_from: an unset date picker means "leave unchanged", the same as not
+    # supplying remind_from: to the typed command. The "Clear remind date" checkbox
+    # clears it, whatever the picker says.
     clear_selected = (
         values.get("remind_clear_block", {}).get("remind_clear", {}).get("selected_options") or []
     )
     if any(option.get("value") == "clear" for option in clear_selected):
-        raw_fields["remind_from"] = "none"
-    elif not raw_fields["remind_from"]:
-        del raw_fields["remind_from"]
+        submitted["remind_from"] = None
+    elif values["remind_block"]["remind_input"].get("selected_date"):
+        submitted["remind_from"] = values["remind_block"]["remind_input"]["selected_date"]
 
-    if not raw_fields["description"] or not raw_fields["description"].strip():
-        ack(response_action="errors", errors={"description_block": "The description can't be empty."})
-        return
-    if not raw_fields["due"]:
-        ack(response_action="errors", errors={"due_block": "Pick a due date."})
+    # Only the fields the person changed in the form are applied — the form submits
+    # every field, and writing them all back would revert whatever someone else changed
+    # while it was open. A modal opened before this existed has no "original": compare
+    # against the current row instead, which is the old behaviour.
+    current = edit_form_values(task)
+    current_fp = dict(current, description=_description_fingerprint(current["description"]))
+    original = metadata.get("original") or current_fp
+
+    def as_opened(field, value):
+        return _description_fingerprint(value) if field == "description" else value
+
+    changed = {
+        field: value for field, value in submitted.items()
+        if as_opened(field, value) != original.get(field)
+    }
+
+    # A field the person changed that someone else also changed, to something else,
+    # since the form opened: don't silently overwrite their change, and don't guess
+    # which one should win. Both landing on the same value is no conflict.
+    conflicts = {
+        EDIT_FIELD_BLOCKS[field]: (
+            "Someone else changed this after you opened the form. "
+            "Close it and open it again to edit the latest version."
+        )
+        for field, value in changed.items()
+        if current_fp[field] != original.get(field) and as_opened(field, value) != current_fp[field]
+    }
+    if conflicts:
+        ack(response_action="errors", errors=conflicts)
         return
 
+    raw_fields = {
+        field: ("none" if value is None and field == "remind_from" else value)
+        for field, value in changed.items()
+    }
     validated, error_field, error_message = validate_edit_fields(task, raw_fields)
     if error_message:
         ack(response_action="errors", errors={EDIT_FIELD_BLOCKS[error_field]: error_message})
@@ -1682,7 +1743,7 @@ def handle_edit_action(ack, body, client):
 
     client.views_open(
         trigger_id=body["trigger_id"],
-        view=build_edit_modal(task, json.dumps({"task_id": task_id, "channel_id": channel_id})),
+        view=build_edit_modal(task, edit_modal_metadata(task, channel_id)),
     )
 
 # unhandled listener errors ----------------------------------------------------------------

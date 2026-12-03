@@ -903,7 +903,9 @@ class BareTaskIdOpensModalTests(EditCommandTestBase):
         self.edit_with_trigger(f"{task_id}")
 
         metadata = json.loads(self.views_open.call_args.kwargs["view"]["private_metadata"])
-        self.assertEqual(metadata, {"task_id": task_id, "channel_id": "C_TEST"})
+        self.assertEqual(metadata["task_id"], task_id)
+        self.assertEqual(metadata["channel_id"], "C_TEST")
+        self.assertIn("original", metadata)  # the values the form opened with (M11)
 
     def test_missing_task_replies_not_found_and_opens_nothing(self):
         result = self.edit_with_trigger("9999")

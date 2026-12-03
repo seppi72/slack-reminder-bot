@@ -197,6 +197,9 @@ Easier on a phone than typing quoted text and dates:
   due date, priority and optional remind date.
 - **`/edit <task_id>`** with nothing after the id opens a form pre-filled with that
   task. It checks the same rules as typed `/edit`, and shows errors under the field.
+  Only the fields you change are saved, so a form left open can't undo someone else's
+  edit. If someone else changed the same field while your form was open, it says so
+  under that field and asks you to reopen the form.
   Leaving the remind date blank keeps the current one. To remove a remind date, tick
   **Clear remind date**, which only appears when the task has one.
 - **Every reminder** has ✅ Done and ✏️ Edit buttons. Done marks the task done, swaps the

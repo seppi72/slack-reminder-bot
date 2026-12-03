@@ -9,6 +9,20 @@ bot logs it at startup (`TaskBot vX.Y.Z starting`). Each version has a matching 
 Every version deploys the usual way (pull, then `pm2 restart taskbot`) unless its entry says
 otherwise. Versions with extra deploy steps also have an entry in `HANDOFF.md`.
 
+## 1.6.0
+
+- **M11: the edit form no longer overwrites other people's changes.** The form submits every
+  field, and every field used to be written back, so a form left open could revert an edit
+  someone made in the meantime.
+  - The form now carries the values it opened with (`edit_modal_metadata()`), and only the
+    fields the person changed are applied. The description is compared by SHA-256
+    fingerprint, because `private_metadata` is capped at 3000 characters.
+  - If a changed field was also changed by someone else, to a different value, since the
+    form opened, the form shows an inline error on that field and writes nothing.
+  - Forms opened before this version (no stored original values) still work as before.
+- Added `tests/test_edit_conflicts.py`. Two modal tests now check only the metadata keys
+  they care about.
+
 ## 1.5.0
 
 - **M5: a remind date can be removed.** Before, a task's `remind_from` could be changed but
