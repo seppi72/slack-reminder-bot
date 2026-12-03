@@ -17,7 +17,7 @@ from slack_sdk.http_retry.builtin_handlers import RateLimitErrorRetryHandler
 from apscheduler.schedulers.background import BackgroundScheduler
 
 # Bumped once per release; see CHANGELOG.md for what each version changed.
-__version__ = "1.7.0"
+__version__ = "1.8.0"
 
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger("task-bot")
@@ -1004,6 +1004,24 @@ def build_edit_modal(task, private_metadata):
     }
 
 
+def task_created_text(task):
+    """The creator's confirmation for a new task (typed /addtask and the form), with a
+    warning when the assignee has no registration channel: their task would otherwise
+    sit silently, with only a server log line saying why."""
+    reminder_note = f" — reminders start {task['remind_from']} (ET)" if task["remind_from"] else ""
+    text = (
+        f'Task #{task["task_id"]} created for <@{task["assignee_id"]}>: '
+        f'"{format_description(task["description"])}" — '
+        f"due {task['due_date']} (ET), priority {task['priority']}{reminder_note}"
+    )
+    if get_registration_by_assignee(task["assignee_id"]) is None:
+        text += (
+            f"\n⚠️ <@{task['assignee_id']}> isn't registered, so this task won't send "
+            "reminders or appear in weekly reports until an admin runs `/register` for them."
+        )
+    return text
+
+
 # slash commands ---------------------------------------------------------------------------
 
 @app.command("/addtask")
@@ -1076,14 +1094,7 @@ def handle_addtask(ack, respond, command, client):
     created_by = command["user_id"]
     task_id = add_task(description, assignee_id, due_date, priority, created_by, remind_from)
 
-    reminder_note = (
-        f" — reminders start {remind_from} (ET)" if remind_from
-        else ""
-    )
-    respond(
-        f'Task #{task_id} created for <@{assignee_id}>: "{format_description(description)}" — '
-        f"due {due_date} (ET), priority {priority}{reminder_note}"
-    )
+    respond(task_created_text(get_task(task_id)))
 
 
 @app.command("/register")
@@ -1606,11 +1617,7 @@ def handle_addtask_submission(ack, body, view, client):
     created_by = body["user"]["id"]
     task_id = add_task(description, assignee_id, due_date, priority, created_by, remind_from)
 
-    reminder_note = f" — reminders start {remind_from} (ET)" if remind_from else ""
-    text = (
-        f'Task #{task_id} created for <@{assignee_id}>: "{format_description(description)}" — '
-        f"due {due_date} (ET), priority {priority}{reminder_note}"
-    )
+    text = task_created_text(get_task(task_id))
 
     metadata = json.loads(view.get("private_metadata") or "{}")
     notify_user(client, metadata.get("channel_id"), created_by, text)

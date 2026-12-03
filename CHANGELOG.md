@@ -9,6 +9,16 @@ bot logs it at startup (`TaskBot vX.Y.Z starting`). Each version has a matching 
 Every version deploys the usual way (pull, then `pm2 restart taskbot`) unless its entry says
 otherwise. Versions with extra deploy steps also have an entry in `HANDOFF.md`.
 
+## 1.8.0
+
+- **M3: warn when the assignee isn't registered.** A task for someone without a
+  registration channel never reminds and never shows in a report, and only a server log
+  said why. The `/addtask` confirmation, typed or from the form, now ends with a warning
+  that names the person and says an admin needs to `/register` them. The task is still
+  created. Both paths now build their confirmation with one function,
+  `task_created_text()`.
+- Added `tests/test_task_creation.py`.
+
 ## 1.7.0
 
 - **M10: due dates in the past are rejected.** A mistyped year (`2025-` for `2026-`) used to

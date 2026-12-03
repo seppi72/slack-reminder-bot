@@ -81,6 +81,8 @@ Existing commands (`/addtask`, `/done`, `/register`, `/unregister`,
 Creates a task assigned to `@person`, due on the given date (Eastern Time).
 
 - Priority is optional and defaults to `MEDIUM`.
+- If the person isn't registered yet, the confirmation says so: their task won't
+  send reminders or show in reports until an admin runs `/register` for them.
 - The due date can't be in the past (today is fine). This catches a mistyped year,
   which would otherwise create a task that's overdue from the start. The same rule
   applies in the form and when `/edit` moves a due date.

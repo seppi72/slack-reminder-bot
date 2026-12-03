@@ -100,7 +100,9 @@ every run. The edit modal's `initial_value` uses the stored plain text directly,
 assignee, tracked in `registrations` keyed by `assignee_id`) before their tasks generate
 reminders or appear in weekly reports. Unregistering renames-then-archives the channel (Slack
 has no hard delete) and deletes the mapping; open tasks for an unregistered assignee are
-silently skipped by reminders/reports rather than erroring.
+skipped by reminders/reports rather than erroring. Creating a task for an unregistered assignee
+succeeds, but the confirmation (`task_created_text()`, shared by typed `/addtask` and the form)
+warns about it.
 
 **Command parsing**: slash commands are parsed with hand-written regexes rather than Slack's
 structured input — `MENTION_RE`/`REST_RE` for `/addtask`, `REGISTER_RE`/`PERSON_TOKEN_RE` for
