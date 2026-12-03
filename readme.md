@@ -15,9 +15,10 @@ instead of one noisy shared channel.
 
 ## Setup
 
-1. Install dependencies: `python3 -m pip install -r requirements.txt`. Versions are
-   pinned to the ones the tests run against. Use the same interpreter PM2 runs the
-   bot with.
+1. Create a venv and install the dependencies into it:
+   `python3 -m venv .venv && .venv/bin/python3 -m pip install -r requirements.txt`.
+   Versions are pinned to the ones the tests run against. Production runs the bot with
+   this venv's `.venv/bin/python3`, so always install with that, not a bare `pip`.
 2. Create a `.env` file next to `main.py` (copy `.env.example` as a starting point)
    with:
    ```
@@ -49,8 +50,8 @@ instead of one noisy shared channel.
      under Socket Mode) → **Subscribe to bot events** → add `app_home_opened` → save.
    - Reinstall the app if Slack asks. No new scopes are needed.
 5. Run with `python main.py` (or under PM2 for production — `pm2 start main.py
-   --interpreter python3 --name taskbot`). It connects over Socket Mode, so no
-   public URL or inbound webhook is needed.
+   --interpreter .venv/bin/python3 --name slack-reminder-bot`). It connects over Socket
+   Mode, so no public URL or inbound webhook is needed.
 
 ### Required Slack bot scopes
 
@@ -377,8 +378,8 @@ so the copy is consistent even if the bot is writing at that moment. Pruning onl
 ever deletes files named like `tasks-YYYY-MM-DD.db`, so anything else you put in
 `backups/` is left alone.
 
-To restore: stop the bot (`pm2 stop taskbot`), copy the backup over `tasks.db`,
-then `pm2 start taskbot`. Anything created or changed after that backup is lost.
+To restore: stop the bot (`pm2 stop slack-reminder-bot`), copy the backup over `tasks.db`,
+then `pm2 start slack-reminder-bot`. Anything created or changed after that backup is lost.
 
 These copies are on the same disk as the database. They protect against a bad
 edit or a broken migration, not against losing the server, so also turn on

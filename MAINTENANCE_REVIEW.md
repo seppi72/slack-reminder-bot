@@ -4,6 +4,38 @@ A scheduled code review of `main.py`, the tests and the repo setup. Each item be
 the problem is, what goes wrong, how it was confirmed, and what "fixed" means. The list is
 written for an agent to work through.
 
+## Status: complete (2026-12-03)
+
+Every item has been resolved, and this file is kept as the record of why each change was
+made. `CHANGELOG.md` refers to items by these IDs. Line numbers and "right now" statements
+below describe the code at review time, not today.
+
+| Item | Resolved in | Item | Resolved in |
+|---|---|---|---|
+| B1 | v1.0.2 | S1 | v1.0.14 |
+| B2 | v1.0.3 | S2 | v1.0.6 (`/freechannel`), v1.2.0 (admin-only) |
+| B3 | v1.0.4 | E1 | v1.0.20 |
+| B4 | v1.0.5 | E2 | v1.0.6 |
+| B5 | v1.1.0 | E3 | v1.0.11 |
+| B6 | v1.0.1 | E4 | v1.15.2 |
+| R1 | v1.0.9 | H1 | v1.0.7 |
+| R2 | v1.0.10 | H2 | v1.0.8 |
+| R3 | v1.0.15 | H3 | v1.0.21 |
+| R4 | v1.0.11 | H4 | v1.0.22 |
+| R5 | v1.0.16 | H5 | v1.0.23 |
+| R6 | v1.0.17 | M1 | v1.13.0 |
+| R7 | v1.0.12 | M2 | v1.9.0 |
+| R8 | v1.0.18 | M3 | v1.8.0 |
+| R9 | v1.0.19 | M4 | v1.11.0 |
+| R10 | v1.0.13 | M5 | v1.5.0 |
+| M6 | v1.10.0 | M7 | v1.3.0 |
+| M8 | Declined by the owner | M9 | v1.4.0 |
+| M10 | v1.7.0 | M11 | v1.6.0 |
+| M12 | v1.14.0 | | |
+
+Added beyond this list: the Pending / Resume buttons (v1.12.0), the App Home tab (v1.15.0),
+and skipping empty weekly reports (v1.16.0).
+
 ## How to work this list
 
 - Read `CLAUDE.md` (tracked as `claude.md`) first. These invariants from it must hold after

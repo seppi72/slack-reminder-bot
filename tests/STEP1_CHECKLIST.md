@@ -37,7 +37,7 @@ scp user@droplet:/tmp/tasks-staging.db ~/taskbot-staging/tasks.db
 ```
 
 - [ ] `~/taskbot-staging/tasks.db` exists and is a **copy** — the live `tasks.db` is untouched.
-- [ ] `pm2 list` on the droplet still shows `taskbot` online and you have started nothing new there.
+- [ ] `pm2 list` on the droplet still shows `slack-reminder-bot` online and you have started nothing new there.
 - [ ] The staging dir has its own `.env`. **Do not reuse the production bot token as-is** unless
       you accept that reminders will post into real people's registered channels.
 
@@ -254,9 +254,9 @@ On the droplet, deploying is just a restart, since nothing about the DB changed:
 
 ```bash
 git pull
-pm2 restart taskbot
-pm2 logs taskbot --lines 50
+pm2 restart slack-reminder-bot
+pm2 logs slack-reminder-bot --lines 50
 ```
 
-- [ ] After restart, `pm2 logs taskbot` shows the bot connecting cleanly, and the next hourly
+- [ ] After restart, `pm2 logs slack-reminder-bot` shows the bot connecting cleanly, and the next hourly
       tick logs `Posted N reminder(s) across M channel(s); 0 failed.`

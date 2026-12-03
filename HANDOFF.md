@@ -4,7 +4,7 @@ One section per change, newest appended at the bottom. Each entry covers what ch
 changed, how to verify it before it goes near production, how to deploy it to the droplet, and
 how to back it out if it misbehaves. Steps 1–3 were the original feature round, which became
 v1.0.0. Versioned entries (`vX.Y.Z`) come from the maintenance releases. Only versions whose
-deploy needs more than pull + `pm2 restart taskbot` get an entry here. `CHANGELOG.md` lists
+deploy needs more than pull + `pm2 restart slack-reminder-bot` get an entry here. `CHANGELOG.md` lists
 every version.
 
 ## Step 1: Per-task notifications
@@ -50,8 +50,8 @@ next cycle, and its siblings are unaffected in either direction.
 **Deploy steps**
 
 1. Pull the change onto the droplet in the checkout the bot runs from.
-2. `pm2 restart taskbot`
-3. `pm2 logs taskbot` — leave it tailing through the first live hourly cycle inside working
+2. `pm2 restart slack-reminder-bot`
+3. `pm2 logs slack-reminder-bot` — leave it tailing through the first live hourly cycle inside working
    hours (9am–9pm ET; outside that window the job is a no-op and proves nothing). Confirm no
    exceptions, and sanity-check the pacing: messages to the same channel should land about a
    second apart, not all at once.
@@ -60,7 +60,7 @@ next cycle, and its siblings are unaffected in either direction.
 
 ```bash
 git checkout -- main.py
-pm2 restart taskbot
+pm2 restart slack-reminder-bot
 ```
 
 No database rollback is needed — this step adds no new column and changes no schema, so an
@@ -141,8 +141,8 @@ that only touches other fields, can't be used to sidestep the cadence.
    the restart also means there's no window where the code is live but the command isn't
    recognized, which is the most likely thing to get reported as a bug.
 2. Pull the change onto the droplet in the checkout the bot runs from.
-3. `pm2 restart taskbot`
-4. `pm2 logs taskbot` — with it tailing, run a real `/edit` against a throwaway task: one
+3. `pm2 restart slack-reminder-bot`
+4. `pm2 logs slack-reminder-bot` — with it tailing, run a real `/edit` against a throwaway task: one
    single-field edit, one multi-field edit, and one deliberately invalid value to confirm it's
    rejected cleanly with the task unchanged. Then bump a task's priority and confirm it's picked
    up on the next hourly cycle inside working hours (9am–9pm ET) rather than sitting out the old
@@ -152,7 +152,7 @@ that only touches other fields, can't be used to sidestep the cadence.
 
 ```bash
 git checkout -- main.py
-pm2 restart taskbot
+pm2 restart slack-reminder-bot
 ```
 
 As with Step 1, there's no database rollback — no new column, no schema change, so an older
@@ -195,8 +195,8 @@ created. Then wait for (or trigger) a reminder and use its Done and Edit buttons
    Request URL. This is a one-time manual step. Without it, Slack silently drops the
    modal-open requests and form submissions, and the buttons do nothing. No new OAuth scopes
    are needed.
-2. Pull, then `pm2 restart taskbot`.
-3. With `pm2 logs taskbot` tailing, open each form once and click a reminder's buttons.
+2. Pull, then `pm2 restart slack-reminder-bot`.
+3. With `pm2 logs slack-reminder-bot` tailing, open each form once and click a reminder's buttons.
 
 **Rollback**
 
@@ -228,7 +228,13 @@ Run the suite locally: `.venv/bin/python -m unittest discover -s tests -p "test_
 On the droplet, plain `pip freeze` showed none of these packages, so `pip` there is not the
 environment the bot runs in. Install into the environment PM2 actually uses:
 
-1. `pm2 describe taskbot`. Note the `interpreter` path (for example `python3`, or a venv's
+> **Deployed 2026-12-03.** The interpreter is the repo's venv,
+> `/root/slack-reminder-bot/.venv/bin/python3`, and the PM2 process is `slack-reminder-bot`.
+> The venv already had the pinned versions. It also had the stub package `dotenv==0.9.9`,
+> which the old `requirements.txt` asked for; it was uninstalled and `python-dotenv` was
+> force-reinstalled, because the two share the `dotenv` module.
+
+1. `pm2 describe slack-reminder-bot`. Note the `interpreter` path (for example `python3`, or a venv's
    `.../bin/python`).
 2. Check what that interpreter has now:
    `<interpreter> -m pip freeze | grep -iE 'slack|apscheduler|dotenv'`.
@@ -238,13 +244,13 @@ environment the bot runs in. Install into the environment PM2 actually uses:
    probably installed some other way. Stop and check how before forcing anything.
 5. Smoke-test the imports:
    `<interpreter> -c "import slack_bolt, slack_sdk, apscheduler, dotenv; print('ok')"`.
-6. `pm2 restart taskbot`, then `pm2 logs taskbot`. Look for `TaskBot v1.0.7 starting`.
+6. `pm2 restart slack-reminder-bot`, then `pm2 logs slack-reminder-bot`. Look for `TaskBot v1.0.7 starting`.
 
 **Rollback**
 
 Reinstall the versions you noted in step 2 with
 `<interpreter> -m pip install slack_bolt==<old> slack_sdk==<old> APScheduler==<old> python-dotenv==<old>`,
-then `pm2 restart taskbot`. There is nothing to undo in the database.
+then `pm2 restart slack-reminder-bot`. There is nothing to undo in the database.
 
 ## v1.0.14: Description storage and rendering
 
@@ -290,8 +296,8 @@ render-time escaping is correct either way.
 
 1. Back up the DB first, because the migration rewrites rows:
    `sqlite3 tasks.db ".backup tasks-before-v1.0.14.db"`.
-2. Pull, then `pm2 restart taskbot`.
-3. `pm2 logs taskbot`. Confirm `TaskBot v1.0.14 starting` and no exceptions.
+2. Pull, then `pm2 restart slack-reminder-bot`.
+3. `pm2 logs slack-reminder-bot`. Confirm `TaskBot v1.0.14 starting` and no exceptions.
 4. `sqlite3 tasks.db "PRAGMA user_version;"` should print `1`.
 
 **Rollback**
@@ -324,7 +330,7 @@ channels.
 1. On the droplet, check `.env` before restarting. `OWNER_ID` and `TEAM_LEADER_IDS` must
    hold the real member IDs of everyone who should manage channels. If both are empty,
    nobody can run these three commands.
-2. Pull, then `pm2 restart taskbot`.
+2. Pull, then `pm2 restart slack-reminder-bot`.
 3. As an admin, run `/register` with no arguments: you should get the usage text. A
    non-admin should get the "Only the owner and team leaders" reply.
 
@@ -355,7 +361,7 @@ week".
 1. **Register the command first.** At [api.slack.com/apps](https://api.slack.com/apps), open
    this app, then **Slash Commands** → **Create New Command**: `/cancel`, usage hint
    `/cancel <task_id>`. No new scopes. Reinstall the app if Slack asks.
-2. Pull, then `pm2 restart taskbot`.
+2. Pull, then `pm2 restart slack-reminder-bot`.
 3. Create a throwaway task, `/cancel` it, and check it's gone from the next reminders.
 
 **Rollback**
@@ -387,7 +393,7 @@ scrolling back.
 1. **Register the command first.** At [api.slack.com/apps](https://api.slack.com/apps), open
    this app, then **Slash Commands** → **Create New Command**: `/tasks`, usage hint
    `/tasks [@person]`. No new scopes. Reinstall the app if Slack asks.
-2. Pull, then `pm2 restart taskbot`.
+2. Pull, then `pm2 restart slack-reminder-bot`.
 3. Run `/tasks`, press Pending on one task, and check the list refreshes with it under
    Pending.
 
@@ -413,7 +419,7 @@ deletes all but the newest 14 copies. `backups/` is git-ignored.
 
 **Deploy steps**
 
-1. Pull, then `pm2 restart taskbot`.
+1. Pull, then `pm2 restart slack-reminder-bot`.
 2. To check it without waiting for 3am, in the bot's directory (the real `.env` is needed,
    as for the v1.0.14 check above):
    `<interpreter> -c "import main; print(main.backup_db())"`. It prints the new file's path.
@@ -452,7 +458,7 @@ anything or scrolling back to its old reminder.
    - **Event Subscriptions** → turn on **Enable Events**. Socket Mode needs no Request
      URL. Under **Subscribe to bot events**, add `app_home_opened`, then save.
    - Reinstall the app if Slack asks. No new scopes are needed.
-2. Pull, then `pm2 restart taskbot`.
+2. Pull, then `pm2 restart slack-reminder-bot`.
 3. Open TaskBot's Home tab, check your tasks are listed, and press a button.
 
 Without step 1 the tab stays empty ("This is the very beginning of your direct message

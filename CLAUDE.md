@@ -16,7 +16,9 @@ pip install -r requirements.txt   # pinned: slack_bolt, slack_sdk, APScheduler 3
 python main.py                    # run the bot (Socket Mode — no public URL needed)
 ```
 
-Production is run under PM2: `pm2 start main.py --interpreter python3 --name taskbot`.
+Production runs under PM2 as `slack-reminder-bot`, with the repo's venv as its interpreter:
+`pm2 start main.py --interpreter .venv/bin/python3 --name slack-reminder-bot`. Install packages with
+that interpreter (`.venv/bin/python3 -m pip install -r requirements.txt`), not a bare `pip`.
 
 Tests (stdlib `unittest`, no extra dependencies; no linter or build step):
 
@@ -33,7 +35,7 @@ and a mocked Slack client, and assert on rows and posted payloads. Every fix sho
 regression test.
 
 Releases: bump `__version__` in `main.py`, add a `CHANGELOG.md` entry, and tag `vX.Y.Z`. Add a
-`HANDOFF.md` entry only when deploying takes more than pull + `pm2 restart taskbot`.
+`HANDOFF.md` entry only when deploying takes more than pull + `pm2 restart slack-reminder-bot`.
 
 Required `.env` (next to `main.py`; copy `.env.example` as a starting point). Every
 workspace-identifying value — tokens, channel/user IDs — lives here, never hardcoded in

@@ -6,8 +6,18 @@ number. The running version is `__version__` in `main.py`, and the
 bot logs it at startup (`TaskBot vX.Y.Z starting`). Each version has a matching git tag
 (`vX.Y.Z`). Item IDs such as B6 or M1 refer to `MAINTENANCE_REVIEW.md`.
 
-Every version deploys the usual way (pull, then `pm2 restart taskbot`) unless its entry says
+Every version deploys the usual way (pull, then `pm2 restart slack-reminder-bot`) unless its entry says
 otherwise. Versions with extra deploy steps also have an entry in `HANDOFF.md`.
+
+## 1.15.1
+
+- **Docs match production.** Docs only; no code changes.
+  - The PM2 process is named `slack-reminder-bot`, not `taskbot`. Every `pm2` command in
+    `CLAUDE.md`, `readme.md`, `HANDOFF.md` and the step checklists now uses that name.
+  - Production runs from the repo's venv (`.venv/bin/python3`). The setup steps and
+    `CLAUDE.md` now say so and install with that interpreter, not a bare `pip`.
+  - The v1.0.7 `HANDOFF.md` entry records what the 2026-12-03 deploy found.
+  - `MAINTENANCE_REVIEW.md` is marked complete, with the version that resolved each item.
 
 ## 1.15.0
 
