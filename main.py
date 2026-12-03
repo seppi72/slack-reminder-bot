@@ -17,7 +17,7 @@ from slack_sdk.http_retry.builtin_handlers import RateLimitErrorRetryHandler
 from apscheduler.schedulers.background import BackgroundScheduler
 
 # Bumped once per release; see CHANGELOG.md for what each version changed.
-__version__ = "1.8.0"
+__version__ = "1.9.0"
 
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger("task-bot")
@@ -1004,6 +1004,41 @@ def build_edit_modal(task, private_metadata):
     }
 
 
+def announce_new_task(task):
+    """Post a new task into its assignee's registration channel, with the same Done/Edit
+    buttons a reminder has, so they hear about it now rather than at the first
+    reminder (which a remind_from date can put days away). Best-effort: a failure is
+    logged and never fails the /addtask that created the task.
+
+    Counts as the task's first reminder (stamps last_reminded_at), so a HIGH task isn't
+    posted again at the top of the hour — unless reminders haven't started yet."""
+    registration = get_registration_by_assignee(task["assignee_id"])
+    if registration is None:
+        return  # task_created_text() warns the creator instead
+    now = now_est()
+    assignee, creator = task["assignee_id"], task["created_by"]
+    heading = f"🆕 New task for <@{assignee}>"
+    if creator and creator != assignee:
+        heading += f" from <@{creator}>"
+    if task["remind_from"]:
+        heading += f" — reminders start {task['remind_from']}"
+    try:
+        blocks, summary = build_task_block(assignee, task, now.date(), heading=heading)
+        app.client.chat_postMessage(
+            channel=registration["channel_id"], text=f"New task: {summary}", blocks=blocks
+        )
+    except Exception:
+        logger.exception("Failed to announce new task #%s in %s", task["task_id"],
+                         registration["channel_id"])
+        return
+    reminders_started = (
+        not task["remind_from"]
+        or datetime.strptime(task["remind_from"], "%Y-%m-%d").date() <= now.date()
+    )
+    if reminders_started:
+        mark_reminded([task["task_id"]], now.isoformat())
+
+
 def task_created_text(task):
     """The creator's confirmation for a new task (typed /addtask and the form), with a
     warning when the assignee has no registration channel: their task would otherwise
@@ -1094,7 +1129,9 @@ def handle_addtask(ack, respond, command, client):
     created_by = command["user_id"]
     task_id = add_task(description, assignee_id, due_date, priority, created_by, remind_from)
 
-    respond(task_created_text(get_task(task_id)))
+    task = get_task(task_id)
+    respond(task_created_text(task))
+    announce_new_task(task)
 
 
 @app.command("/register")
@@ -1617,10 +1654,11 @@ def handle_addtask_submission(ack, body, view, client):
     created_by = body["user"]["id"]
     task_id = add_task(description, assignee_id, due_date, priority, created_by, remind_from)
 
-    text = task_created_text(get_task(task_id))
+    task = get_task(task_id)
 
     metadata = json.loads(view.get("private_metadata") or "{}")
-    notify_user(client, metadata.get("channel_id"), created_by, text)
+    notify_user(client, metadata.get("channel_id"), created_by, task_created_text(task))
+    announce_new_task(task)
 
 
 @app.view("edit_task_modal")
@@ -1826,12 +1864,15 @@ def handle_listener_error(error, body, respond, client):
 
 # hourly reminders ---------------------------------------------------------------------------
 
-def build_task_block(assignee_id, task, today_date):
+def build_task_block(assignee_id, task, today_date, heading=None):
     """One reminder message for one task: the list of Block Kit blocks to render (a
     section plus a Done/Edit actions row, so acting on the reminder needs no typing),
     plus the top-level `text` Slack uses for notification previews (mobile push,
     desktop banner, sidebar unread) — those are driven by `text`, not by the blocks,
-    so it has to name the task rather than just say "reminder"."""
+    so it has to name the task rather than just say "reminder".
+
+    `heading` (mrkdwn) replaces the plain assignee mention on the first line, for
+    messages that aren't routine reminders, such as the new-task notice."""
     eff_priority = effective_priority(task, today_date)
 
     section = {
@@ -1839,7 +1880,7 @@ def build_task_block(assignee_id, task, today_date):
         "text": {
             "type": "mrkdwn",
             "text": (
-                f"<@{assignee_id}>\n"
+                f"{heading or f'<@{assignee_id}>'}\n"
                 f'• [{eff_priority}] #{task["task_id"]} '
                 f'{format_description(task["description"])} — due {task["due_date"]}'
             ),

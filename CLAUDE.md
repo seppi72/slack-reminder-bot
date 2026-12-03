@@ -102,7 +102,9 @@ reminders or appear in weekly reports. Unregistering renames-then-archives the c
 has no hard delete) and deletes the mapping; open tasks for an unregistered assignee are
 skipped by reminders/reports rather than erroring. Creating a task for an unregistered assignee
 succeeds, but the confirmation (`task_created_text()`, shared by typed `/addtask` and the form)
-warns about it.
+warns about it. For a registered assignee, `announce_new_task()` posts the task into their
+channel at creation (best-effort; it stamps `last_reminded_at` unless `remind_from` is still in
+the future).
 
 **Command parsing**: slash commands are parsed with hand-written regexes rather than Slack's
 structured input — `MENTION_RE`/`REST_RE` for `/addtask`, `REGISTER_RE`/`PERSON_TOKEN_RE` for

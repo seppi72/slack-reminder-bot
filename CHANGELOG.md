@@ -9,6 +9,20 @@ bot logs it at startup (`TaskBot vX.Y.Z starting`). Each version has a matching 
 Every version deploys the usual way (pull, then `pm2 restart taskbot`) unless its entry says
 otherwise. Versions with extra deploy steps also have an entry in `HANDOFF.md`.
 
+## 1.9.0
+
+- **M2: the assignee hears about a new task right away.** Before, they heard nothing until
+  the first reminder, which a `remind:` date could put days away. Creating a task (typed or
+  from the form) now posts "🆕 New task for @person from @creator" into the assignee's
+  channel, with the usual Done and Edit buttons (`announce_new_task()`).
+  - The notice counts as the first reminder: it stamps `last_reminded_at`, so a HIGH task
+    isn't posted again at the top of the hour. A task whose `remind_from` is still in the
+    future is announced but not stamped.
+  - No notice for an unregistered assignee. The creator gets the v1.8.0 warning instead.
+  - A failed notice is logged and never fails the `/addtask`.
+  - `build_task_block()` takes an optional `heading` for this.
+- More tests in `tests/test_task_creation.py`.
+
 ## 1.8.0
 
 - **M3: warn when the assignee isn't registered.** A task for someone without a
