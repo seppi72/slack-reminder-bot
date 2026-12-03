@@ -230,9 +230,17 @@ Easier on a phone than typing quoted text and dates:
   under that field and asks you to reopen the form.
   Leaving the remind date blank keeps the current one. To remove a remind date, tick
   **Clear remind date**, which only appears when the task has one.
-- **Every reminder** has ✅ Done and ✏️ Edit buttons. Done marks the task done, swaps the
-  reminder for a confirmation (so it can't be clicked twice), and notifies the creator
-  or assignee like `/done`. Edit opens the edit form.
+- **Every reminder** has ✅ Done, ⏸ Pending and ✏️ Edit buttons. Done marks the task
+  done, swaps the reminder for a confirmation (so it can't be clicked twice), and
+  notifies the creator or assignee like `/done`. Edit opens the edit form.
+- **⏸ Pending** puts a task on hold, for example while waiting on someone else. A
+  pending task sends no reminders at all, even once it's overdue. Anyone can press
+  it, and the assignee and creator (whichever didn't press it) get a DM. The reminder
+  changes to show it's on pending, with ✅ Done, ▶️ Resume and ✏️ Edit buttons.
+  **▶️ Resume** puts it back on its normal reminders from the next hourly run. A
+  pending task can still be marked done, cancelled or edited at any time.
+- To finish a pending task without scrolling back to its reminder, use the buttons
+  in the **Pending** section of the weekly report.
 
 Form confirmations come back as a private message in the channel where you ran the
 command, or as a DM from the bot if it can't post there. These need **Interactivity &
@@ -308,13 +316,16 @@ otherwise.
 ## Weekly report
 
 Fires every Friday at 6pm ET. Each registered person gets one message in their
-own channel with three sections:
+own channel with three sections, plus a fourth when something is pending:
 
 - ✅ **Completed this week** — tasks marked done since the previous report
   (last Friday at 6pm), so nothing finished over the weekend is missed.
 - ⏳ **Backlog / overdue** — still open, past their due date.
 - 📌 **To do** — still open, not yet due (includes tasks whose deferred
   `remind:` date hasn't arrived yet).
+- ⏸ **Pending** — on hold, with ✅ Done, ▶️ Resume and ✏️ Edit buttons on each
+  task. Pressing one updates just that line of the report. This section only
+  appears when something is pending.
 
 No `@mentions` — it's posted straight into their own private channel, so
 there's nothing to tag.

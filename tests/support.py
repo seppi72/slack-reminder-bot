@@ -211,7 +211,8 @@ class TaskBotTestCase(unittest.TestCase):
         return [c.kwargs for c in calls if channel is None or c.kwargs.get("channel") == channel]
 
     def posted_text(self, channel=None):
-        return "\n".join(f"{p.get('text')}\n{json.dumps(p.get('blocks'))}" for p in self.posts(channel))
+        return "\n".join(f"{p.get('text')}\n{json.dumps(p.get('blocks'), ensure_ascii=False)}"
+                         for p in self.posts(channel))
 
     def ephemerals(self, user=None):
         calls = self.client.chat_postEphemeral.call_args_list

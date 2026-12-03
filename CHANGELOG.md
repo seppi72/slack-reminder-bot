@@ -9,6 +9,25 @@ bot logs it at startup (`TaskBot vX.Y.Z starting`). Each version has a matching 
 Every version deploys the usual way (pull, then `pm2 restart taskbot`) unless its entry says
 otherwise. Versions with extra deploy steps also have an entry in `HANDOFF.md`.
 
+## 1.12.0
+
+- **Pending: put a task on hold.** New task status `pending` and two new buttons.
+  - Every reminder now has ✅ Done, ⏸ Pending and ✏️ Edit. Pressing Pending stops all
+    reminders for the task, even once it's overdue. The reminder updates in place to show
+    it's on pending, with ✅ Done, ▶️ Resume and ✏️ Edit.
+  - ▶️ Resume reopens the task and clears `last_reminded_at`, so it reminds from the next
+    hourly run.
+  - Anyone can press either button. The assignee and creator, whichever didn't press it,
+    get a DM.
+  - A pending task can still be marked done (button or `/done`), cancelled or edited.
+  - The weekly report has a new **Pending** section, shown only when something is pending,
+    with Done/Resume/Edit buttons on each task. Pressing one updates only that line of the
+    report. A task's line and its buttons are never split across messages.
+  - Old reminder messages keep their Done/Edit buttons; only new ones get Pending.
+- Status changes now share one guarded `UPDATE` helper, and the "why didn't that work"
+  reply depends on which button was pressed (`closed_task_text(task, action)`).
+- Added `tests/test_pending.py`.
+
 ## 1.11.0
 
 - **M4: `/cancel <task_id>`.** Marking a task done was the only way to get rid of one, which

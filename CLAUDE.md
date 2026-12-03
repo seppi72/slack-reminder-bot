@@ -106,9 +106,12 @@ warns about it. For a registered assignee, `announce_new_task()` posts the task 
 channel at creation (best-effort; it stamps `last_reminded_at` unless `remind_from` is still in
 the future).
 
-**Task status**: `open`, `done` or `cancelled`. Only `open` tasks remind. `mark_done()` and
-`cancel_task()` both update `... AND status = 'open'`, so exactly one of two racing closes wins;
-the loser replies with `closed_task_text()`. `/cancel` is limited like reassigning
+**Task status**: `open`, `pending`, `done` or `cancelled`. Only `open` tasks remind.
+`ACTIVE_STATUSES` (open, pending) are the unfinished ones: both can be marked done, cancelled or
+edited. The ⏸ Pending / ▶️ Resume buttons (`set_pending()`, `resume_task()`; resuming clears
+`last_reminded_at`) move a task between open and pending. Every status change is a guarded
+`UPDATE ... AND status ...`, so exactly one of two racing changes wins; the loser replies with
+`closed_task_text(task, action)`. `/cancel` is limited like reassigning
 (`can_cancel()`), and cancelled tasks are left out of the weekly report entirely.
 
 **Command parsing**: slash commands are parsed with hand-written regexes rather than Slack's
@@ -198,7 +201,15 @@ whole assignee at the end; keep it that way, since a mid-loop failure would othe
 double-remind the tasks that already posted or block the ones after it.
 
 **Weekly report** (`send_weekly_reports`, scheduled Fridays 6pm ET): one message per registered
-person in their own channel, split into completed-this-week / backlog-overdue / still-to-do.
+person in their own channel, split into completed-this-week / backlog-overdue / still-to-do, plus
+a Pending section (only when something is pending) whose tasks are list items with buttons.
+
+**Task buttons**: `task_buttons()` gives Done / Pending-or-Resume / Edit for one active task.
+Reminders put them in an actions row `task_actions_<id>`, and a press replaces the whole
+message. Lists (the report's Pending section, `/tasks`) use `build_task_list_item()`: a section
+`item_<id>` plus actions `item_actions_<id>`. A press there swaps only that item
+(`replace_list_item()`), so the rest of the message survives. The handlers tell the two apart by
+the pressed block's id (`task_action_context()`).
 "This week" means since the previous report (the scheduled slot one week before the latest
 one, `latest_report_slot(now) - 7 days`, i.e. last Friday 6pm), not since Monday — a Monday
 start dropped weekend completions from every report. The window is anchored to the schedule,
