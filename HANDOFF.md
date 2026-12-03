@@ -301,3 +301,164 @@ at worst, a description containing a raw `<` renders oddly. For a byte-for-byte 
 the data too, stop the bot and restore the backup from step 1
 (`cp tasks-before-v1.0.14.db tasks.db`). That loses any tasks created or changed since the
 deploy.
+
+## v1.2.0: Admin-only channel commands
+
+**What changed**
+
+`/register`, `/unregister` and `/freechannel` now only work for the admins: `OWNER_ID`
+plus everyone in `TEAM_LEADER_IDS`. Anyone else gets "Only the owner and team leaders can
+use `/register`." and nothing is touched in Slack.
+
+**Why**
+
+Any workspace member could create private channels, archive anyone's channel or rename
+channels.
+
+**How to test before deploying to the droplet**
+
+`tests/test_admin.py`.
+
+**Deploy steps**
+
+1. On the droplet, check `.env` before restarting. `OWNER_ID` and `TEAM_LEADER_IDS` must
+   hold the real member IDs of everyone who should manage channels. If both are empty,
+   nobody can run these three commands.
+2. Pull, then `pm2 restart taskbot`.
+3. As an admin, run `/register` with no arguments: you should get the usage text. A
+   non-admin should get the "Only the owner and team leaders" reply.
+
+**Rollback**
+
+Check out the previous version and restart. Nothing is stored.
+
+## v1.11.0: /cancel
+
+**What changed**
+
+New slash command `/cancel <task_id>`. It sets the task's status to `cancelled`. A
+cancelled task never reminds, can't be marked done, and is left out of the weekly report.
+Only the assignee, the creator or an admin can cancel. No database columns were added;
+`status` just gets a new value.
+
+**Why**
+
+Marking a task done was the only way to get rid of one, which inflated "Completed this
+week".
+
+**How to test before deploying to the droplet**
+
+`tests/test_cancel.py`.
+
+**Deploy steps**
+
+1. **Register the command first.** At [api.slack.com/apps](https://api.slack.com/apps), open
+   this app, then **Slash Commands** → **Create New Command**: `/cancel`, usage hint
+   `/cancel <task_id>`. No new scopes. Reinstall the app if Slack asks.
+2. Pull, then `pm2 restart taskbot`.
+3. Create a throwaway task, `/cancel` it, and check it's gone from the next reminders.
+
+**Rollback**
+
+Check out the previous version and restart. Older code ignores `cancelled` rows for
+reminders and reports, because it only selects `open` and `done`. The command can stay
+registered; Slack will show an error for it until the code is redeployed.
+
+## v1.13.0: /tasks
+
+**What changed**
+
+New slash command `/tasks [@person]`. It privately lists someone's open and pending tasks
+with their ids, each with Done, Pending or Resume, and Edit buttons. Pressing a button
+refreshes the list. Plain `/tasks` shows your own tasks.
+
+**Why**
+
+`/done`, `/edit` and `/cancel` need a task id, which only appeared in reminders and weekly
+reports. A pending task, or one with a future remind date, could only be found by
+scrolling back.
+
+**How to test before deploying to the droplet**
+
+`tests/test_tasks_list.py`.
+
+**Deploy steps**
+
+1. **Register the command first.** At [api.slack.com/apps](https://api.slack.com/apps), open
+   this app, then **Slash Commands** → **Create New Command**: `/tasks`, usage hint
+   `/tasks [@person]`. No new scopes. Reinstall the app if Slack asks.
+2. Pull, then `pm2 restart taskbot`.
+3. Run `/tasks`, press Pending on one task, and check the list refreshes with it under
+   Pending.
+
+**Rollback**
+
+Check out the previous version and restart. Nothing is stored.
+
+## v1.14.0: Daily database backups
+
+**What changed**
+
+A new scheduled job, `daily_backup`, runs every day at 3am ET. It copies `tasks.db` to
+`backups/tasks-YYYY-MM-DD.db` next to `main.py` using SQLite's online backup API, then
+deletes all but the newest 14 copies. `backups/` is git-ignored.
+
+**Why**
+
+`tasks.db` was the only copy of every task and registration.
+
+**How to test before deploying to the droplet**
+
+`tests/test_backup.py`.
+
+**Deploy steps**
+
+1. Pull, then `pm2 restart taskbot`.
+2. To check it without waiting for 3am, in the bot's directory (the real `.env` is needed,
+   as for the v1.0.14 check above):
+   `<interpreter> -c "import main; print(main.backup_db())"`. It prints the new file's path.
+   That file is today's backup, so the 3am run just overwrites it.
+3. `ls -la backups/`, and keep an eye on disk space: 14 copies take 14 times the size of
+   `tasks.db`.
+4. Recommended: turn on DigitalOcean droplet backups too. These copies live on the same
+   disk, so they don't survive losing the droplet.
+
+**Rollback**
+
+Check out the previous version and restart. The `backups/` folder can stay or be deleted.
+
+## v1.15.0: App Home tab
+
+**What changed**
+
+TaskBot now has a Home tab. Clicking TaskBot in the Slack sidebar and opening **Home**
+shows the viewer's own open and pending tasks, each with Done, Pending or Resume, and
+Edit buttons. Pressing a button refreshes the tab. Edits started from the tab confirm by
+DM, since the tab isn't a channel.
+
+**Why**
+
+So a pending task, which no longer posts reminders, can be marked done without typing
+anything or scrolling back to its old reminder.
+
+**How to test before deploying to the droplet**
+
+`tests/test_app_home.py`.
+
+**Deploy steps**
+
+1. **Slack app config, once, at [api.slack.com/apps](https://api.slack.com/apps):**
+   - **App Home** → **Show Tabs** → turn on **Home Tab**.
+   - **Event Subscriptions** → turn on **Enable Events**. Socket Mode needs no Request
+     URL. Under **Subscribe to bot events**, add `app_home_opened`, then save.
+   - Reinstall the app if Slack asks. No new scopes are needed.
+2. Pull, then `pm2 restart taskbot`.
+3. Open TaskBot's Home tab, check your tasks are listed, and press a button.
+
+Without step 1 the tab stays empty ("This is the very beginning of your direct message
+history") or is hidden. Nothing else is affected.
+
+**Rollback**
+
+Check out the previous version and restart. The tab shows its last published content until
+the config is turned off again. Nothing is stored.

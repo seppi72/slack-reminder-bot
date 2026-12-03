@@ -50,7 +50,7 @@ class RegistrationTestBase(unittest.TestCase):
             self.addCleanup(patcher.stop)
         main.init_db()
 
-    def run_command(self, name, text, user_id=ADMIN):
+    def run_command(self, name, text, user_id=OWNER):
         respond = mock.Mock()
         get_handler("command", name)(mock.Mock(), respond, {"text": text, "user_id": user_id})
         return "\n".join(str(c.args[0]) for c in respond.call_args_list)
@@ -106,7 +106,9 @@ class InviteListTests(RegistrationTestBase):
 
     def test_unset_owner_id_is_not_invited_or_reported_missing(self):
         with mock.patch.object(main, "OWNER_ID", ""):
-            reply = self.run_command("/register", f"<@{ASSIGNEE}> someone-tasks")
+            reply = self.run_command(
+                "/register", f"<@{ASSIGNEE}> someone-tasks", user_id=LEADERS[0]
+            )
 
         self.assertNotIn("", self.invited())
         self.assertNotIn("<@>", reply)

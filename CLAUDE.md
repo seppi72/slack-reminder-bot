@@ -55,7 +55,8 @@ the same category as registering a new slash command.
 
 Before this bot is functional, `.env` must have real Slack member IDs for `TEAM_LEADER_IDS`
 (auto-invited to every registration channel) and `OWNER_ID` (always invited to every
-registration channel). Left unset, `main.py` logs a startup warning, but invites will still be
+registration channel). Together they are the admins, the only people who can run
+`/register`, `/unregister` and `/freechannel`. Left unset, `main.py` logs a startup warning, but invites will still be
 incomplete — check `.env` first when `/register` misbehaves.
 
 ## Architecture
@@ -80,7 +81,9 @@ deployment is just a restart, never a manual migration — new columns must be a
 `_migrate_columns()`, not just the `CREATE TABLE` statement, or existing production DBs won't
 pick them up. One-time *data* fixes go in `_migrate_data()` instead, as numbered
 `if version < N` steps tracked in SQLite's `PRAGMA user_version`. Never edit a step that has
-shipped, because production has already run it.
+shipped, because production has already run it. `backup_db()` (daily at 3am ET) copies the DB with
+SQLite's backup API to `backups/tasks-YYYY-MM-DD.db` and `prune_backups()` keeps the newest
+`BACKUP_KEEP`, deleting only files matching `BACKUP_FILE_RE`.
 
 **Task descriptions** are stored as plain text and escaped only when rendered. Every input
 path (typed `/addtask`, typed `/edit`, both modals) runs `normalize_description()`, which
@@ -92,11 +95,26 @@ become inert `@here`-style text, because otherwise a reminder would ping the who
 every run. The edit modal's `initial_value` uses the stored plain text directly, since
 `plain_text_input` is not mrkdwn. A new render site must use `format_description()`.
 
+**Admins**: `OWNER_ID` plus `TEAM_LEADER_IDS` (`is_admin()`). `/register`, `/unregister` and
+`/freechannel` start with `reject_non_admin()`, which replies and stops for anyone else.
+
 **Registration model**: a person must be `/register`ed (one real private Slack channel per
 assignee, tracked in `registrations` keyed by `assignee_id`) before their tasks generate
 reminders or appear in weekly reports. Unregistering renames-then-archives the channel (Slack
 has no hard delete) and deletes the mapping; open tasks for an unregistered assignee are
-silently skipped by reminders/reports rather than erroring.
+skipped by reminders/reports rather than erroring. Creating a task for an unregistered assignee
+succeeds, but the confirmation (`task_created_text()`, shared by typed `/addtask` and the form)
+warns about it. For a registered assignee, `announce_new_task()` posts the task into their
+channel at creation (best-effort; it stamps `last_reminded_at` unless `remind_from` is still in
+the future).
+
+**Task status**: `open`, `pending`, `done` or `cancelled`. Only `open` tasks remind.
+`ACTIVE_STATUSES` (open, pending) are the unfinished ones: both can be marked done, cancelled or
+edited. The ⏸ Pending / ▶️ Resume buttons (`set_pending()`, `resume_task()`; resuming clears
+`last_reminded_at`) move a task between open and pending. Every status change is a guarded
+`UPDATE ... AND status ...`, so exactly one of two racing changes wins; the loser replies with
+`closed_task_text(task, action)`. `/cancel` is limited like reassigning
+(`can_cancel()`), and cancelled tasks are left out of the weekly report entirely.
 
 **Command parsing**: slash commands are parsed with hand-written regexes rather than Slack's
 structured input — `MENTION_RE`/`REST_RE` for `/addtask`, `REGISTER_RE`/`PERSON_TOKEN_RE` for
@@ -110,14 +128,20 @@ one. Handlers call `resolve_username_or_reply()`, which turns not-found, ambiguo
 errors into a reply.
 
 **Task editing** (`/edit <task_id> field:value [field:value ...]`): editable fields are
-`description`, `due`, `priority`, `remind_from`; no permission check (anyone can edit any task,
-matching `/done`), and no new DB columns. Parsing is field-name-based — the argument string is
+`description`, `due`, `priority`, `remind_from` (typed `/edit` also accepts `remind:`, `/addtask`'s
+name for it, through `EDIT_FIELD_ALIASES`) and `assignee`. Anyone can edit any task, matching
+`/done`, except the assignee: only the assignee, the creator or an admin may change it
+(`can_reassign()`). Typed `/edit` resolves an `assignee:` mention or `@username` to a user id
+(`resolve_assignee_value()`) before validation; the form's `assignee_block` is a users_select.
+A reassignment resets `last_reminded_at`, and `announce_reassignment()` posts the task into the
+new assignee's channel and a note into the old one's. Parsing is field-name-based — the argument string is
 split on the known `field:` tokens, so unlike `/addtask` (whose description must be quoted)
 there is no quoting mechanism, and a `description` value containing literal `due:`/`priority:`/
 `remind_from:` text will be misparsed as the start of a new field. Validation and applying the
 edit are `validate_edit_fields()`/`apply_edit()` — the single source of truth used by both the
 typed command and the edit modal (see below), so a rule only has to be written once. Validation
-mirrors `/addtask`'s (date format, priority in HIGH/MEDIUM/LOW, `remind_from` on or before
+mirrors `/addtask`'s (date format, a new `due` not before today per `past_due_error()`, priority
+in HIGH/MEDIUM/LOW, `remind_from` on or before
 `due`) and is atomic: every supplied field is validated first, and only if all pass is anything
 written, so a bad value never leaves a half-applied edit. The `remind_from <= due` check uses
 the post-edit values — the newly supplied one where given, the task's stored one otherwise — so
@@ -133,13 +157,20 @@ is not enough, though no new scopes are needed.
 `/addtask` with no arguments, and `/edit <task_id>` with a bare task id and no `field:value`
 pairs, open a Block Kit modal (`build_addtask_modal()`/`build_edit_modal()`) instead of showing
 a usage error — a real user-picker, date-pickers, and a priority select, pre-filled from the
-task's current row for edits. Typed usage of both commands is completely unchanged; the modals
+task's current row for edits. A Slack date picker can't be emptied once set, so the edit
+modal clears `remind_from` through a separate "Clear remind date" checkbox (`remind_clear_block`,
+only present when the task has one); typed `/edit` clears it with `remind_from:none`
+(`REMIND_FROM_CLEAR_VALUES`). Typed usage of both commands is completely unchanged; the modals
 are additive. Modal submissions are handled by `@app.view("addtask_modal")` and
 `@app.view("edit_task_modal")`; the edit one calls the same `validate_edit_fields()`/
 `apply_edit()` functions the typed `/edit` uses, so there's exactly one rulebook for what's a
 valid edit — a modal field error surfaces inline via `ack(response_action="errors", ...)`
-rather than a chat reply. Both modals carry the invoking channel (and, for edits, the task id)
-through `private_metadata` as JSON, since a view submission payload has no `channel_id` of its
+rather than a chat reply. The edit modal submits every field, but `handle_edit_submission()` only
+applies those that differ from what the form opened with (`edit_form_values()`; the
+description is compared by SHA-256 fingerprint, because `private_metadata` is capped at 3000
+characters). A changed field that someone else also changed to a different value since the
+form opened is refused inline. Open every edit modal with `edit_modal_metadata()`. Both modals carry the invoking channel (and, for edits, the task id and the values the form
+opened with, from `edit_modal_metadata()`) through `private_metadata` as JSON, since a view submission payload has no `channel_id` of its
 own; the confirmation posts back as a `chat_postEphemeral` into that channel, falling back to
 a bot DM (`notify_user()`) when that channel is a DM or one the bot isn't in. Every reminder
 message (`build_task_block()`) also gets a "✅ Done" / "✏️ Edit" actions row — `mark_done_btn`
@@ -156,10 +187,14 @@ BACKLOG for overdue tasks). Once a task's due date passes it becomes "BACKLOG" f
 reminder purposes regardless of its original priority, and reverts to hourly nagging —
 `effective_priority()` is the single source of truth for this and must be used anywhere a
 task's current (as opposed to originally-set) priority matters. Reminders are also silent
-entirely outside 9am–9pm ET (`is_working_hours`), and a task with a future `remind_from`
+entirely outside 9am–9pm ET and all weekend (`is_working_hours`, `WEEKEND_WEEKDAYS`). The
+sending runs are 09:00–20:00, so an interval only works as intended if it fits that window:
+MEDIUM's 6 hours means 9am and 3pm. A task with a future `remind_from`
 (`remind:` flag on `/addtask`) stays silent until that date regardless of priority. Each due
 task gets its own `chat_postMessage` (one per-task block builder returning a section + a
-Done/Edit actions row, no bundling of an assignee's tasks into a single message), with
+Done/Edit actions row, no bundling of an assignee's tasks into a single message; its
+top-level `text`, the push preview, carries the first `NOTIFICATION_DESCRIPTION_CHARS` of the
+description), with
 `REMINDER_POST_DELAY_SECONDS` (~1.1s) slept between
 consecutive posts to the same channel to stay under Slack's ~1 msg/sec/channel limit — so
 posting is deliberately not the place to add more per-task Slack API calls. `last_reminded_at`
@@ -168,7 +203,20 @@ whole assignee at the end; keep it that way, since a mid-loop failure would othe
 double-remind the tasks that already posted or block the ones after it.
 
 **Weekly report** (`send_weekly_reports`, scheduled Fridays 6pm ET): one message per registered
-person in their own channel, split into completed-this-week / backlog-overdue / still-to-do.
+person in their own channel, split into completed-this-week / backlog-overdue / still-to-do, plus
+a Pending section (only when something is pending) whose tasks are list items with buttons.
+
+**Task buttons**: `task_buttons()` gives Done / Pending-or-Resume / Edit for one active task.
+Reminders put them in an actions row `task_actions_<id>`, and a press replaces the whole
+message. Lists (the report's Pending section, `/tasks`) use `build_task_list_item()`: a section
+`item_<id>` plus actions `item_actions_<id>`. A press in the report swaps only that item
+(`replace_list_item()`), so the rest of the message survives. `/tasks` (`build_tasks_list()`) is
+ephemeral, which `chat.update` can't edit, so its items use `tasks_<id>`/`tasks_actions_<id>` and
+a press re-renders the whole list through `respond(replace_original=True)`. The App Home tab
+(`app_home_opened` → `publish_home()`) shows the same list for the viewer, with `home_` item ids;
+a press there republishes the tab with `views.publish`. It needs the Home tab and the
+`app_home_opened` bot event turned on in the app config, but no scopes. The handlers tell the two apart by
+the pressed block's id (`task_action_context()`).
 "This week" means since the previous report (the scheduled slot one week before the latest
 one, `latest_report_slot(now) - 7 days`, i.e. last Friday 6pm), not since Monday — a Monday
 start dropped weekend completions from every report. The window is anchored to the schedule,

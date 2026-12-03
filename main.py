@@ -2,6 +2,7 @@ import os
 import re
 import json
 import time
+import hashlib
 import sqlite3
 import logging
 from dotenv import load_dotenv
@@ -16,7 +17,7 @@ from slack_sdk.http_retry.builtin_handlers import RateLimitErrorRetryHandler
 from apscheduler.schedulers.background import BackgroundScheduler
 
 # Bumped once per release; see CHANGELOG.md for what each version changed.
-__version__ = "1.0.23"
+__version__ = "1.15.0"
 
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger("task-bot")
@@ -54,6 +55,24 @@ if not OWNER_ID or not TEAM_LEADER_IDS:
         "OWNER_ID and/or TEAM_LEADER_IDS are not set in .env — /register invites will "
         "be incomplete until they are."
     )
+
+
+def is_admin(user_id):
+    """Whether user_id may run the channel-managing commands (/register, /unregister,
+    /freechannel) and manage any task: the owner or a team leader. Reads the module
+    globals at call time, so an empty OWNER_ID or TEAM_LEADER_IDS just means fewer
+    admins, never that "" matches."""
+    return bool(user_id) and user_id in ({OWNER_ID, *TEAM_LEADER_IDS} - {""})
+
+
+def reject_non_admin(command, respond, name):
+    """For the admin-only slash command `name`: reply and return True if the caller
+    isn't an admin (the handler then stops), else return False."""
+    if is_admin(command.get("user_id")):
+        return False
+    respond(f"Only the owner and team leaders can use `{name}`.")
+    return True
+
 
 # set timezone to Eastern Time (handles EST/EDT automatically)
 EST_TZ = ZoneInfo("America/New_York")
@@ -115,9 +134,13 @@ def _option_for_priority(priority):
 # reminder if at least this many hours have passed since it was last reminded.
 # BACKLOG (i.e. overdue) tasks nag hourly regardless of their original priority,
 # since something being overdue is more urgent than its original label.
+#
+# The runs that send are 09:00 through 20:00, so an interval only means what it says
+# if it fits inside that window: MEDIUM's 6 hours gives 9am and 3pm (twice a day). The
+# old 12 hours could never fit twice, so MEDIUM was effectively daily, the same as LOW.
 REMINDER_INTERVAL_HOURS = {
     "HIGH": 1,
-    "MEDIUM": 12,
+    "MEDIUM": 6,
     "LOW": 24,
     "BACKLOG": 1,
 }
@@ -141,6 +164,9 @@ MAX_BLOCKS_PER_MESSAGE = 50
 # A task description is rendered at most this long inside a block (the full text stays
 # in the DB), so a single task line can never blow a section's limit on its own.
 MAX_RENDERED_DESCRIPTION_CHARS = 500
+# How much of the description a reminder's notification preview (its top-level `text`)
+# shows. Phone banners cut off long text anyway.
+NOTIFICATION_DESCRIPTION_CHARS = 80
 
 
 def truncate_description(description, limit=MAX_RENDERED_DESCRIPTION_CHARS):
@@ -209,6 +235,18 @@ def format_description(description):
     return render_description(truncate_description(description))
 
 
+def past_due_error(due_date):
+    """The error to show for a new due date (YYYY-MM-DD) that is already in the past,
+    or None if it's today or later. A typo'd year (2025- for 2026-) would otherwise
+    create a task that's overdue from the start and nags every hour."""
+    if datetime.strptime(due_date, "%Y-%m-%d").date() < now_est().date():
+        return (
+            f"The due date {due_date} is already in the past. "
+            "Pick today or a later date (Eastern Time)."
+        )
+    return None
+
+
 def effective_priority(task, today_date):
     """A task's priority for display/sort purposes: BACKLOG if its due date
     has passed, otherwise whatever priority was set on it."""
@@ -221,9 +259,14 @@ def effective_priority(task, today_date):
 
 NON_WORKING_START_HOUR = 21  # 9pm EST — reminders stop at/after this hour
 NON_WORKING_END_HOUR = 9     # 9am EST — reminders resume at/after this hour
+# Saturday and Sunday (weekday() 5 and 6) are silent all day, for every priority,
+# overdue tasks included. Only reminders: the Friday report is scheduled separately.
+WEEKEND_WEEKDAYS = {5, 6}
 
 
 def is_working_hours(now_dt):
+    if now_dt.weekday() in WEEKEND_WEEKDAYS:
+        return False
     hour = now_dt.hour
     if NON_WORKING_START_HOUR > NON_WORKING_END_HOUR:
         # window wraps past midnight, e.g. 9pm -> 9am.
@@ -272,15 +315,26 @@ UNREGISTER_MENTION_RE = re.compile(
     r'^\s*(?:<@(?P<user_id>\w+)(?:\|[^>]*)?>|@(?P<username>[A-Za-z0-9_.\-]+))\s*$'
 )
 
-# /edit — user-facing field name -> the tasks column it writes to. Only `due` differs
-# from its column name; the other three are spelled the same as their columns.
+# /edit — user-facing field name -> the tasks column it writes to. `due` and `assignee`
+# differ from their column names; the others are spelled the same as their columns.
 EDIT_FIELD_COLUMNS = {
     "description": "description",
     "due": "due_date",
     "priority": "priority",
     "remind_from": "remind_from",
+    "assignee": "assignee_id",
 }
 EDIT_FIELD_NAMES = set(EDIT_FIELD_COLUMNS)
+# A remind_from value that clears it instead of setting a date: `/edit 42 remind_from:none`
+# (or an empty `remind_from:`).
+REMIND_FROM_CLEAR_VALUES = {"", "none"}
+# A validated assignee is a Slack user id; typed /edit resolves a mention or @username
+# to one before validation (resolve_assignee_value()).
+USER_ID_RE = re.compile(r'^[UW]\w+$')  # same id shape MENTION_RE accepts
+# The value of a typed `assignee:` — a linked mention or a plain @username.
+ASSIGNEE_VALUE_RE = re.compile(
+    r'^(?:<@(?P<user_id>[UW]\w+)(?:\|[^>]*)?>|@(?P<username>[A-Za-z0-9_.\-]+))$'
+)
 
 # A task id is 1-12 ASCII digits. re.ASCII matters: without it \d also matches other
 # Unicode digits, and str.isdigit() is even True for "²", which int() then rejects. The
@@ -302,8 +356,11 @@ EDIT_TASK_ID_RE = re.compile(
 # A field only starts at the beginning of the fields text or right after whitespace,
 # so `description:` isn't matched inside some longer word.
 EDIT_FIELD_RE = re.compile(
-    r'(?:^|(?<=\s))(description|due|priority|remind_from):', re.IGNORECASE
+    r'(?:^|(?<=\s))(description|due|priority|remind_from|remind|assignee):', re.IGNORECASE
 )
+# Alternative spellings accepted by the typed /edit -> the canonical field name.
+# `remind:` is what /addtask calls the same date, so people reach for it in /edit too.
+EDIT_FIELD_ALIASES = {"remind": "remind_from"}
 
 
 def parse_edit_command(text):
@@ -333,7 +390,8 @@ def parse_edit_command(text):
     fields = {}
     for index, match in enumerate(matches):
         value_end = matches[index + 1].start() if index + 1 < len(matches) else len(fields_text)
-        fields[match.group(1).lower()] = fields_text[match.end():value_end].strip()
+        name = match.group(1).lower()
+        fields[EDIT_FIELD_ALIASES.get(name, name)] = fields_text[match.end():value_end].strip()
 
     return int(head.group("task_id")), fields
 
@@ -467,7 +525,7 @@ def init_db():
             description TEXT NOT NULL,
             assignee_id TEXT NOT NULL,
             due_date TEXT NOT NULL,      -- 'YYYY-MM-DD', Eastern Time
-            status TEXT NOT NULL DEFAULT 'open',      -- open | done
+            status TEXT NOT NULL DEFAULT 'open',      -- open | pending | done | cancelled
             priority TEXT NOT NULL DEFAULT 'MEDIUM',  -- HIGH | MEDIUM | LOW
             created_by TEXT NOT NULL,
             completed_at TEXT,             -- ISO timestamp (Eastern Time), set when marked done
@@ -596,6 +654,18 @@ def get_open_tasks():
     return rows
 
 
+def get_active_tasks(assignee_id):
+    """One person's open and pending tasks."""
+    conn = get_conn()
+    rows = conn.execute(
+        "SELECT * FROM tasks WHERE assignee_id = ? AND status IN ('open', 'pending') "
+        "ORDER BY due_date ASC, task_id ASC",
+        (assignee_id,),
+    ).fetchall()
+    conn.close()
+    return rows
+
+
 def get_task(task_id):
     conn = get_conn()
     row = conn.execute("SELECT * FROM tasks WHERE task_id = ?", (task_id,)).fetchone()
@@ -606,13 +676,78 @@ def get_task(task_id):
 def mark_done(task_id):
     conn = get_conn()
     cur = conn.execute(
-        "UPDATE tasks SET status = 'done', completed_at = ? WHERE task_id = ? AND status = 'open'",
+        "UPDATE tasks SET status = 'done', completed_at = ? "
+        "WHERE task_id = ? AND status IN ('open', 'pending')",
         (now_est().isoformat(), task_id),
     )
     conn.commit()
     updated = cur.rowcount
     conn.close()
     return updated > 0
+
+
+# Statuses of a task that isn't finished. Only `open` ones remind; `pending` ones are on
+# hold (no reminders) but can still be marked done, cancelled, edited or resumed.
+ACTIVE_STATUSES = ("open", "pending")
+
+
+def _set_status(task_id, new_status, from_status, extra_sql="", extra_params=()):
+    """Atomically move one task from `from_status` to `new_status`: the `AND status`
+    guard means that of two racing changes (a double-tap, Done racing Pending) exactly
+    one wins. Returns whether this call won."""
+    conn = get_conn()
+    cur = conn.execute(
+        f"UPDATE tasks SET status = ?{extra_sql} WHERE task_id = ? AND status = ?",
+        (new_status, *extra_params, task_id, from_status),
+    )
+    conn.commit()
+    updated = cur.rowcount
+    conn.close()
+    return updated > 0
+
+
+def cancel_task(task_id):
+    """Cancel an open or pending task. Like mark_done() it's atomic: of two concurrent
+    cancels (or a cancel racing a Done), exactly one wins. A cancelled task never reminds
+    and is left out of reports."""
+    conn = get_conn()
+    cur = conn.execute(
+        "UPDATE tasks SET status = 'cancelled' WHERE task_id = ? AND status IN ('open', 'pending')",
+        (task_id,),
+    )
+    conn.commit()
+    updated = cur.rowcount
+    conn.close()
+    return updated > 0
+
+
+def set_pending(task_id):
+    """Put an open task on hold: no reminders until resume_task()."""
+    return _set_status(task_id, "pending", "open")
+
+
+def resume_task(task_id):
+    """Take a pending task off hold. last_reminded_at is cleared so it reminds on the
+    next hourly run rather than waiting out an interval from before it was paused."""
+    return _set_status(task_id, "open", "pending", ", last_reminded_at = NULL")
+
+
+def task_status(task):
+    """A task row's status; 'open' for a row (or test dict) that predates the column."""
+    return task["status"] if "status" in task.keys() else "open"
+
+
+def closed_task_text(task, action="done"):
+    """Why `action` ("done", "cancel", "pending", "resume") didn't apply to a task,
+    from its current status."""
+    task_id, status = task["task_id"], task_status(task)
+    if status == "cancelled":
+        return f"Task #{task_id} was cancelled."
+    if action == "pending" and status == "pending":
+        return f"Task #{task_id} is already on pending."
+    if action == "resume" and status == "open":
+        return f"Task #{task_id} isn't on pending."
+    return f"Task #{task_id} is already marked done."
 
 
 def update_task(task_id, updates):
@@ -657,6 +792,12 @@ def validate_edit_fields(task, raw_fields):
             if value not in VALID_PRIORITIES:
                 valid = ", ".join(sorted(VALID_PRIORITIES, key=lambda p: PRIORITY_RANK[p]))
                 return None, "priority", f"`{raw_value}` isn't a valid `priority`. Use one of: {valid}."
+        elif field == "assignee":
+            if not USER_ID_RE.match(value):
+                return None, "assignee", "Pick the new `assignee` from the mention dropdown."
+        elif field == "remind_from" and value.lower() in REMIND_FROM_CLEAR_VALUES:
+            # clears it: reminders follow the normal cadence again from the next run
+            value = None
         else:  # due / remind_from — both are plain YYYY-MM-DD dates
             try:
                 # Re-format through strftime rather than storing the raw input: strptime
@@ -668,6 +809,12 @@ def validate_edit_fields(task, raw_fields):
                 value = datetime.strptime(value, "%Y-%m-%d").strftime("%Y-%m-%d")
             except ValueError:
                 return None, field, f"That `{field}` date doesn't look valid. Use YYYY-MM-DD (Eastern Time)."
+            # Only a due date being moved is checked: restating an overdue task's
+            # current due date is a no-op, not an error.
+            if field == "due" and value != task["due_date"]:
+                past_error = past_due_error(value)
+                if past_error:
+                    return None, "due", past_error
         validated[field] = value
 
     # Cross-field check against the state the task would END UP in, so editing only one
@@ -683,12 +830,25 @@ def validate_edit_fields(task, raw_fields):
     return validated, None, None
 
 
+def can_reassign(task, user_id):
+    """Only the task's assignee, its creator or an admin may change who it's assigned
+    to. Every other field stays open to anyone, like /done."""
+    return user_id in (task["assignee_id"], task["created_by"]) or is_admin(user_id)
+
+
+REASSIGN_DENIED = "Only the assignee, the person who created the task, or an admin can reassign it."
+
+
 def format_change(field, old, new):
     """One '• field: old -> new' line of an edit confirmation (typed /edit and modal)."""
     if field == "description":
         old, new = format_description(old), format_description(new)
-    cadence_note = " (reminder cadence reset)" if field == "priority" else ""
-    return f"• {field}: {old if old is not None else '(none)'} -> {new}{cadence_note}"
+    elif field == "assignee":
+        old, new = f"<@{old}>", f"<@{new}>"
+    cadence_note = " (reminder cadence reset)" if field in ("priority", "assignee") else ""
+    old = old if old is not None else "(none)"
+    new = new if new is not None else "(none)"
+    return f"• {field}: {old} -> {new}{cadence_note}"
 
 
 def apply_edit(task_id, task, validated):
@@ -710,9 +870,10 @@ def apply_edit(task_id, task, validated):
     if not updates:
         return changes
 
-    if "priority" in updates:
+    if "priority" in updates or "assignee_id" in updates:
         # Start the new priority's cadence now rather than waiting out however much
-        # of the old interval had already elapsed since the last reminder.
+        # of the old interval had already elapsed since the last reminder. A new
+        # assignee starts fresh too (announce_reassignment() then stamps it).
         updates["last_reminded_at"] = None
 
     update_task(task_id, updates)
@@ -743,8 +904,8 @@ def mark_reminded(task_ids, when_iso, conn=None):
 
 
 def get_tasks_for_weekly_report(window_start_iso):
-    """Every task relevant to this week's report: still-open tasks (regardless of when
-    created) plus tasks completed since window_start_iso.
+    """Every task relevant to this week's report: still-open and pending tasks
+    (regardless of when created) plus tasks completed since window_start_iso.
 
     completed_at and window_start_iso are both Eastern-Time ISO strings, compared as
     plain strings. That is only correct while the two share a UTC offset, which holds at
@@ -752,7 +913,7 @@ def get_tasks_for_weekly_report(window_start_iso):
     early on a Sunday."""
     conn = get_conn()
     rows = conn.execute(
-        "SELECT * FROM tasks WHERE status = 'open' "
+        "SELECT * FROM tasks WHERE status IN ('open', 'pending') "
         "OR (status = 'done' AND completed_at >= ?) "
         "ORDER BY assignee_id, due_date ASC",
         (window_start_iso,),
@@ -777,6 +938,7 @@ def get_tasks_for_weekly_report(window_start_iso):
 # block_id the view doesn't have, so these must match build_edit_modal() exactly — note
 # remind_from's block is `remind_block`, not `remind_from_block`.
 EDIT_FIELD_BLOCKS = {
+    "assignee": "assignee_block",
     "description": "description_block",
     "due": "due_block",
     "priority": "priority_block",
@@ -838,6 +1000,39 @@ def build_addtask_modal(private_metadata):
     }
 
 
+def _description_fingerprint(description):
+    """A short stand-in for a description inside private_metadata, which Slack caps at
+    3000 characters — too small to carry a long description itself."""
+    return hashlib.sha256((description or "").encode("utf-8")).hexdigest()
+
+
+def edit_form_values(task):
+    """The values the edit modal shows for `task`, per /edit field name — what
+    build_edit_modal() pre-fills, and so what the person saw when they opened it."""
+    return {
+        "description": task["description"],
+        "due": task["due_date"],
+        "priority": _option_for_priority(task["priority"])["value"],
+        "remind_from": task["remind_from"] or None,
+        "assignee": task["assignee_id"],
+    }
+
+
+def edit_modal_metadata(task, channel_id):
+    """private_metadata for the edit modal: which task and channel, plus the values it
+    was opened with, so the submission can tell which fields the person actually
+    changed (see handle_edit_submission)."""
+    original = edit_form_values(task)
+    original["description"] = _description_fingerprint(original["description"])
+    return json.dumps({"task_id": task["task_id"], "channel_id": channel_id, "original": original})
+
+
+REMIND_CLEAR_OPTION = {
+    "text": {"type": "plain_text", "text": "Remove it — remind on the normal schedule"},
+    "value": "clear",
+}
+
+
 def build_edit_modal(task, private_metadata):
     due_element = {"type": "datepicker", "action_id": "due_input"}
     if task["due_date"]:
@@ -846,6 +1041,21 @@ def build_edit_modal(task, private_metadata):
     remind_element = {"type": "datepicker", "action_id": "remind_input"}
     if task["remind_from"]:
         remind_element["initial_date"] = task["remind_from"]
+    # A Slack date picker can't be emptied once it has a date, so clearing a set
+    # remind_from needs its own control. Only offered when there's something to clear.
+    clear_blocks = []
+    if task["remind_from"]:
+        clear_blocks.append({
+            "type": "input",
+            "block_id": "remind_clear_block",
+            "optional": True,
+            "label": {"type": "plain_text", "text": "Clear remind date"},
+            "element": {
+                "type": "checkboxes",
+                "action_id": "remind_clear",
+                "options": [REMIND_CLEAR_OPTION],
+            },
+        })
 
     return {
         "type": "modal",
@@ -855,6 +1065,16 @@ def build_edit_modal(task, private_metadata):
         "submit": {"type": "plain_text", "text": "Save"},
         "close": {"type": "plain_text", "text": "Cancel"},
         "blocks": [
+            {
+                "type": "input",
+                "block_id": "assignee_block",
+                "label": {"type": "plain_text", "text": "Assignee"},
+                "element": {
+                    "type": "users_select",
+                    "action_id": "assignee_select",
+                    "initial_user": task["assignee_id"],
+                },
+            },
             {
                 "type": "input",
                 "block_id": "description_block",
@@ -889,10 +1109,123 @@ def build_edit_modal(task, private_metadata):
                 "optional": True,
                 "label": {"type": "plain_text", "text": "Remind starting"},
                 "element": remind_element,
-                "hint": {"type": "plain_text", "text": "Leave blank to keep it unchanged — there's no way to clear it back to unset here."},
+                "hint": {"type": "plain_text", "text": "Reminders stay silent until this date. Leave blank to keep it unchanged."},
             },
+            *clear_blocks,
         ],
     }
+
+
+def resolve_assignee_value(value, respond):
+    """A typed `assignee:` value (mention or @username) -> user id, or None after
+    replying with why not."""
+    match = ASSIGNEE_VALUE_RE.match((value or "").strip())
+    if not match:
+        respond(
+            f"Couldn't read `{value}` as a person. Use `assignee:@person`, picked from the "
+            "mention dropdown."
+        )
+        return None
+    if match.group("user_id"):
+        return match.group("user_id")
+    return resolve_username_or_reply(match.group("username"), respond)
+
+
+def unregistered_warning(assignee_id):
+    """A line warning that assignee_id has no registration channel, or "" if they do."""
+    if get_registration_by_assignee(assignee_id) is not None:
+        return ""
+    return (
+        f"\n⚠️ <@{assignee_id}> isn't registered, so this task won't send reminders or "
+        "appear in weekly reports until an admin runs `/register` for them."
+    )
+
+
+def edit_confirmation_text(task_id, changes):
+    """The editor's confirmation for an edit (typed /edit and the form)."""
+    if not changes:
+        return f"No changes — task #{task_id} already matches what you specified."
+    lines = [f"Task #{task_id} updated:"]
+    lines.extend(format_change(field, old, new) for field, old, new in changes)
+    text = "\n".join(lines)
+    for field, _, new in changes:
+        if field == "assignee":
+            text += unregistered_warning(new)
+    return text
+
+
+def announce_reassignment(task_id, changes, editor_id):
+    """After an edit that changed the assignee: post the task into the new assignee's
+    channel (like a new task, with buttons) and a one-line note into the old one's."""
+    for field, old_assignee, new_assignee in changes:
+        if field != "assignee":
+            continue
+        task = get_task(task_id)
+        heading = f"🔁 Task reassigned to <@{new_assignee}> from <@{old_assignee}> by <@{editor_id}>"
+        announce_new_task(task, heading=heading, label="Reassigned to you")
+        old_registration = get_registration_by_assignee(old_assignee)
+        if old_registration is None:
+            continue
+        try:
+            app.client.chat_postMessage(
+                channel=old_registration["channel_id"],
+                text=(
+                    f'🔁 Task #{task_id} ("{format_description(task["description"])}") was '
+                    f"reassigned to <@{new_assignee}> by <@{editor_id}>."
+                ),
+            )
+        except Exception:
+            logger.exception("Failed to tell %s's channel about reassigned task #%s",
+                             old_assignee, task_id)
+
+
+def announce_new_task(task, heading=None, label="New task"):
+    """Post a new task into its assignee's registration channel, with the same Done/Edit
+    buttons a reminder has, so they hear about it now rather than at the first
+    reminder (which a remind_from date can put days away). Best-effort: a failure is
+    logged and never fails the /addtask that created the task.
+
+    Counts as the task's first reminder (stamps last_reminded_at), so a HIGH task isn't
+    posted again at the top of the hour — unless reminders haven't started yet."""
+    registration = get_registration_by_assignee(task["assignee_id"])
+    if registration is None:
+        return  # the creator's / editor's confirmation warns instead
+    now = now_est()
+    assignee, creator = task["assignee_id"], task["created_by"]
+    if heading is None:
+        heading = f"🆕 New task for <@{assignee}>"
+        if creator and creator != assignee:
+            heading += f" from <@{creator}>"
+    if task["remind_from"]:
+        heading += f" — reminders start {task['remind_from']}"
+    try:
+        blocks, summary = build_task_block(assignee, task, now.date(), heading=heading)
+        app.client.chat_postMessage(
+            channel=registration["channel_id"], text=f"{label}: {summary}", blocks=blocks
+        )
+    except Exception:
+        logger.exception("Failed to announce new task #%s in %s", task["task_id"],
+                         registration["channel_id"])
+        return
+    reminders_started = (
+        not task["remind_from"]
+        or datetime.strptime(task["remind_from"], "%Y-%m-%d").date() <= now.date()
+    )
+    if reminders_started:
+        mark_reminded([task["task_id"]], now.isoformat())
+
+
+def task_created_text(task):
+    """The creator's confirmation for a new task (typed /addtask and the form), with a
+    warning when the assignee has no registration channel: their task would otherwise
+    sit silently, with only a server log line saying why."""
+    reminder_note = f" — reminders start {task['remind_from']} (ET)" if task["remind_from"] else ""
+    text = (
+        f'Task #{task["task_id"]} created for <@{task["assignee_id"]}>: '
+        f'"{format_description(task["description"])}" — '
+        f"due {task['due_date']} (ET), priority {task['priority']}{reminder_note}"
+    )
+    return text + unregistered_warning(task["assignee_id"])
 
 
 # slash commands ---------------------------------------------------------------------------
@@ -944,6 +1277,10 @@ def handle_addtask(ack, respond, command, client):
     except ValueError:
         respond("That date doesn't look valid. Use YYYY-MM-DD (Eastern Time).")
         return
+    past_error = past_due_error(due_date)
+    if past_error:
+        respond(past_error)
+        return
 
     priority_input = rest_match.group("priority")
     priority = priority_input.upper() if priority_input else DEFAULT_PRIORITY
@@ -963,19 +1300,16 @@ def handle_addtask(ack, respond, command, client):
     created_by = command["user_id"]
     task_id = add_task(description, assignee_id, due_date, priority, created_by, remind_from)
 
-    reminder_note = (
-        f" — reminders start {remind_from} (ET)" if remind_from
-        else ""
-    )
-    respond(
-        f'Task #{task_id} created for <@{assignee_id}>: "{format_description(description)}" — '
-        f"due {due_date} (ET), priority {priority}{reminder_note}"
-    )
+    task = get_task(task_id)
+    respond(task_created_text(task))
+    announce_new_task(task)
 
 
 @app.command("/register")
 def handle_register(ack, respond, command):
     ack()
+    if reject_non_admin(command, respond, "/register"):
+        return
     text = command.get("text", "").strip()
 
     match = REGISTER_RE.match(text)
@@ -1131,6 +1465,8 @@ def handle_register(ack, respond, command):
 @app.command("/unregister")
 def handle_unregister(ack, respond, command):
     ack()
+    if reject_non_admin(command, respond, "/unregister"):
+        return
     text = unwrap_mailto(command.get("text", "").strip())
 
     if not text:
@@ -1230,6 +1566,8 @@ def handle_unregister(ack, respond, command):
 @app.command("/freechannel")
 def handle_freechannel(ack, respond, command):
     ack()
+    if reject_non_admin(command, respond, "/freechannel"):
+        return
     name = command.get("text", "").strip().lower()
 
     if not name:
@@ -1359,17 +1697,17 @@ def notify_user(client, channel_id, user_id, text):
         logger.exception("Failed to DM %s", user_id)
 
 
-def notify_done(client, task, actor_id):
-    """DM the assignee and creator that a task was marked done, skipping whichever of
-    them triggered the action themselves. Shared by /done and the reminder message's
-    Done button."""
+def notify_done(client, task, actor_id, what="was marked done"):
+    """DM the assignee and creator that something happened to a task ("was marked
+    done", "was cancelled by @x"), skipping whichever of them did it themselves. Shared
+    by /done, the reminder message's Done button and /cancel."""
     notify_ids = {task["assignee_id"], task["created_by"]}
     notify_ids.discard(actor_id)
     for user_id in notify_ids:
         try:
             client.chat_postMessage(
                 channel=user_id,
-                text=f'Task #{task["task_id"]} ("{format_description(task["description"])}") was marked done.',
+                text=f'Task #{task["task_id"]} ("{format_description(task["description"])}") {what}.',
             )
         except Exception:
             logger.exception("Failed to DM %s about task #%s", user_id, task["task_id"])
@@ -1392,12 +1730,144 @@ def handle_done(ack, respond, command, client):
     # mark_done()'s `AND status = 'open'` is the atomic guard: the check above only gives
     # the friendlier message, and two concurrent /done calls can both pass it. Whoever
     # loses the UPDATE must not confirm or notify a second time.
-    if task["status"] == "done" or not mark_done(task_id):
-        respond(f"Task #{task_id} is already marked done.")
+    if task["status"] not in ACTIVE_STATUSES or not mark_done(task_id):
+        respond(closed_task_text(get_task(task_id)))
         return
 
     respond(f'Task #{task_id} ("{format_description(task["description"])}") marked done.')
     notify_done(client, task, command["user_id"])
+
+
+# /tasks shows at most this many tasks: each is two blocks (line + buttons), and one
+# message holds at most 50 blocks.
+TASK_LIST_LIMIT = 20
+
+
+def _task_list_line(task, today_date):
+    eff = effective_priority(task, today_date)
+    when = f"overdue, was due {task['due_date']}" if eff == "BACKLOG" else f"due {task['due_date']}"
+    line = f'• [{eff}] #{task["task_id"]} {format_description(task["description"])} — {when}'
+    if task["remind_from"] and task_status(task) == "open":
+        if datetime.strptime(task["remind_from"], "%Y-%m-%d").date() > today_date:
+            line += f" — reminders start {task['remind_from']}"
+    return line
+
+
+def build_tasks_list(assignee_id, viewer_id, kind="tasks"):
+    """The /tasks reply for one person: (text, blocks). Open tasks first, most urgent
+    first, then pending ones, each with its buttons. Rows that can't be read are left
+    out, like everywhere else. `kind` is the list items' block-id prefix: "tasks" for
+    the /tasks reply, "home" for the App Home tab."""
+    today = now_est().date()
+    who = "Your" if assignee_id == viewer_id else f"<@{assignee_id}>'s"
+    open_items, pending_items = [], []
+    for task in get_active_tasks(assignee_id):
+        try:
+            line = _task_list_line(task, today)
+            rank = PRIORITY_RANK.get(effective_priority(task, today), UNKNOWN_PRIORITY_RANK)
+        except Exception:
+            logger.exception("Leaving task #%s out of /tasks: unreadable row", task["task_id"])
+            continue
+        target = pending_items if task_status(task) == "pending" else open_items
+        target.append(((rank, task["due_date"]), task, line))
+    open_items.sort(key=lambda item: item[0])
+
+    if not open_items and not pending_items:
+        text = f"{who} task list is empty: no open or pending tasks."
+        return text, [{"type": "section", "text": {"type": "mrkdwn", "text": text}}]
+
+    # the most urgent open tasks first; pending ones get whatever room is left
+    open_shown = open_items[:TASK_LIST_LIMIT]
+    pending_shown = pending_items[:TASK_LIST_LIMIT - len(open_shown)]
+    hidden = len(open_items) + len(pending_items) - len(open_shown) - len(pending_shown)
+    title = f"*{who} tasks* — {len(open_items)} open, {len(pending_items)} pending"
+    blocks = [{"type": "section", "text": {"type": "mrkdwn",
+                                           "text": title + unregistered_warning(assignee_id)}}]
+    for heading, items in (
+        ("🔔 *Open*", open_shown),
+        ("⏸ *Pending* — no reminders until resumed", pending_shown),
+    ):
+        if not items:
+            continue
+        blocks.append({"type": "section", "text": {"type": "mrkdwn", "text": heading}})
+        for _, task, line in items:
+            blocks.extend(build_task_list_item(task, line, kind=kind))
+    if hidden:
+        blocks.append({"type": "context", "elements": [{"type": "mrkdwn", "text": (
+            f"…and {hidden} more not shown. Finish or cancel some to see the rest."
+        )}]})
+    return f"{who} tasks: {len(open_items)} open, {len(pending_items)} pending", blocks
+
+
+@app.command("/tasks")
+def handle_tasks(ack, respond, command):
+    """Show one person's open and pending tasks, privately, with buttons on each.
+    Anyone can look at anyone's list, as anyone can /edit any task."""
+    ack()
+    text = command.get("text", "").strip()
+    if not text:
+        assignee_id = command["user_id"]
+    else:
+        assignee_id = resolve_assignee_value(text, respond)
+        if assignee_id is None:
+            return
+    list_text, blocks = build_tasks_list(assignee_id, command["user_id"])
+    respond(text=list_text, blocks=blocks)
+
+
+def build_home_view(user_id):
+    """TaskBot's App Home tab for user_id: their own open and pending tasks with buttons,
+    always one click away in the sidebar."""
+    _, blocks = build_tasks_list(user_id, user_id, kind="home")
+    blocks.append({"type": "context", "elements": [{"type": "mrkdwn", "text": (
+        f"Updated {format_report_time(now_est())} ET. Open this tab again to refresh. "
+        "`/tasks @person` shows someone else's."
+    )}]})
+    return {"type": "home", "blocks": blocks}
+
+
+def publish_home(client, user_id):
+    client.views_publish(user_id=user_id, view=build_home_view(user_id))
+
+
+@app.event("app_home_opened")
+def handle_app_home_opened(event, client):
+    # the same event fires for the Messages tab; only the Home tab has a view to publish
+    if event.get("tab") != "home":
+        return
+    publish_home(client, event["user"])
+
+
+def can_cancel(task, user_id):
+    """Cancelling removes a task from everyone's view, so it's limited like
+    reassigning: the assignee, the creator or an admin."""
+    return can_reassign(task, user_id)
+
+
+@app.command("/cancel")
+def handle_cancel(ack, respond, command, client):
+    ack()
+    task_id = parse_task_id(command.get("text", ""))
+    if task_id is None:
+        respond(
+            "Usage: `/cancel <task_id>` — for a task that's no longer needed. Unlike "
+            "`/done`, it won't count as completed in the weekly report."
+        )
+        return
+
+    task = get_task(task_id)
+    if task is None:
+        respond(f"No task #{task_id} found.")
+        return
+    if not can_cancel(task, command["user_id"]):
+        respond("Only the assignee, the person who created the task, or an admin can cancel it.")
+        return
+    if task["status"] not in ACTIVE_STATUSES or not cancel_task(task_id):
+        respond(closed_task_text(get_task(task_id)))
+        return
+
+    respond(f'Task #{task_id} ("{format_description(task["description"])}") cancelled.')
+    notify_done(client, task, command["user_id"], what=f"was cancelled by <@{command['user_id']}>")
 
 
 @app.command("/edit")
@@ -1417,16 +1887,13 @@ def handle_edit(ack, respond, command, client):
                 return
             client.views_open(
                 trigger_id=command["trigger_id"],
-                view=build_edit_modal(task, json.dumps({
-                    "task_id": task["task_id"],
-                    "channel_id": command["channel_id"],
-                })),
+                view=build_edit_modal(task, edit_modal_metadata(task, command["channel_id"])),
             )
             return
 
         respond(
             "Usage: `/edit <task_id> field:value [field:value ...]` — editable fields: "
-            "description, due, priority, remind_from.\n"
+            "description, due, priority, remind_from (or remind; `none` clears it), assignee.\n"
             "Example: `/edit 42 due:2026-08-20 priority:HIGH`\n"
             "Or just `/edit <task_id>` with nothing else to fill out a form instead.\n"
             f"Here's exactly what I received:\n```{text!r}```"
@@ -1438,20 +1905,23 @@ def handle_edit(ack, respond, command, client):
         respond(f"No task #{task_id} found.")
         return
 
+    if "assignee" in fields:
+        if not can_reassign(task, command["user_id"]):
+            respond(REASSIGN_DENIED)
+            return
+        assignee_id = resolve_assignee_value(fields["assignee"], respond)
+        if assignee_id is None:
+            return
+        fields["assignee"] = assignee_id
+
     validated, error_field, error_message = validate_edit_fields(task, fields)
     if error_message:
         respond(error_message)
         return
 
     changes = apply_edit(task_id, task, validated)
-    if not changes:
-        respond(f"No changes — task #{task_id} already matches what you specified.")
-        return
-
-    lines = [f"Task #{task_id} updated:"]
-    lines.extend(format_change(field, old, new) for field, old, new in changes)
-
-    respond("\n".join(lines))
+    respond(edit_confirmation_text(task_id, changes))
+    announce_reassignment(task_id, changes, command["user_id"])
 
 
 @app.view("addtask_modal")
@@ -1473,6 +1943,8 @@ def handle_addtask_submission(ack, body, view, client):
         errors["description_block"] = "Description can't be empty."
     if not due_date:
         errors["due_block"] = "Pick a due date."
+    elif past_due_error(due_date):
+        errors["due_block"] = past_due_error(due_date)
     if remind_from and due_date:
         remind_dt = datetime.strptime(remind_from, "%Y-%m-%d").date()
         due_dt = datetime.strptime(due_date, "%Y-%m-%d").date()
@@ -1488,14 +1960,11 @@ def handle_addtask_submission(ack, body, view, client):
     created_by = body["user"]["id"]
     task_id = add_task(description, assignee_id, due_date, priority, created_by, remind_from)
 
-    reminder_note = f" — reminders start {remind_from} (ET)" if remind_from else ""
-    text = (
-        f'Task #{task_id} created for <@{assignee_id}>: "{format_description(description)}" — '
-        f"due {due_date} (ET), priority {priority}{reminder_note}"
-    )
+    task = get_task(task_id)
 
     metadata = json.loads(view.get("private_metadata") or "{}")
-    notify_user(client, metadata.get("channel_id"), created_by, text)
+    notify_user(client, metadata.get("channel_id"), created_by, task_created_text(task))
+    announce_new_task(task)
 
 
 @app.view("edit_task_modal")
@@ -1514,24 +1983,77 @@ def handle_edit_submission(ack, body, view, client):
         return
 
     values = view["state"]["values"]
-    raw_fields = {
-        "description": values["description_block"]["description_input"]["value"],
-        "due": values["due_block"]["due_input"]["selected_date"],
-        "priority": values["priority_block"]["priority_select"]["selected_option"]["value"],
-        "remind_from": values["remind_block"]["remind_input"].get("selected_date"),
-    }
-    # remind_from is optional in the modal — an unset/cleared date picker means "leave
-    # unchanged", the same as simply not supplying remind_from: to the typed command.
-    if not raw_fields["remind_from"]:
-        del raw_fields["remind_from"]
+    description = values["description_block"]["description_input"]["value"]
+    due = values["due_block"]["due_input"]["selected_date"]
 
-    if not raw_fields["description"] or not raw_fields["description"].strip():
+    if not description or not description.strip():
         ack(response_action="errors", errors={"description_block": "The description can't be empty."})
         return
-    if not raw_fields["due"]:
+    if not due:
         ack(response_action="errors", errors={"due_block": "Pick a due date."})
         return
 
+    submitted = {
+        "description": normalize_description(description).strip(),
+        "due": due,
+        "priority": values["priority_block"]["priority_select"]["selected_option"]["value"],
+    }
+    # remind_from: an unset date picker means "leave unchanged", the same as not
+    # supplying remind_from: to the typed command. The "Clear remind date" checkbox
+    # clears it, whatever the picker says.
+    clear_selected = (
+        values.get("remind_clear_block", {}).get("remind_clear", {}).get("selected_options") or []
+    )
+    if any(option.get("value") == "clear" for option in clear_selected):
+        submitted["remind_from"] = None
+    elif values["remind_block"]["remind_input"].get("selected_date"):
+        submitted["remind_from"] = values["remind_block"]["remind_input"]["selected_date"]
+    # absent from forms opened before the assignee picker existed
+    assignee = values.get("assignee_block", {}).get("assignee_select", {}).get("selected_user")
+    if assignee:
+        submitted["assignee"] = assignee
+
+    # Only the fields the person changed in the form are applied — the form submits
+    # every field, and writing them all back would revert whatever someone else changed
+    # while it was open. A modal opened before this existed has no "original": compare
+    # against the current row instead, which is the old behaviour.
+    current = edit_form_values(task)
+    current_fp = dict(current, description=_description_fingerprint(current["description"]))
+    original = metadata.get("original") or current_fp
+
+    def as_opened(field, value):
+        return _description_fingerprint(value) if field == "description" else value
+
+    # A field missing from `original` (added to the form after it was opened) is
+    # compared against the current row.
+    changed = {
+        field: value for field, value in submitted.items()
+        if as_opened(field, value) != original.get(field, current_fp[field])
+    }
+
+    # A field the person changed that someone else also changed, to something else,
+    # since the form opened: don't silently overwrite their change, and don't guess
+    # which one should win. Both landing on the same value is no conflict.
+    conflicts = {
+        EDIT_FIELD_BLOCKS[field]: (
+            "Someone else changed this after you opened the form. "
+            "Close it and open it again to edit the latest version."
+        )
+        for field, value in changed.items()
+        if current_fp[field] != original.get(field, current_fp[field])
+        and as_opened(field, value) != current_fp[field]
+    }
+    if conflicts:
+        ack(response_action="errors", errors=conflicts)
+        return
+    if "assignee" in changed and not can_reassign(task, editor_id):
+        ack(response_action="errors", errors={"assignee_block": REASSIGN_DENIED})
+        return
+
+    raw_fields = {
+        field: ("none" if value is None and field == "remind_from" else value)
+        for field, value in changed.items()
+    }
     validated, error_field, error_message = validate_edit_fields(task, raw_fields)
     if error_message:
         ack(response_action="errors", errors={EDIT_FIELD_BLOCKS[error_field]: error_message})
@@ -1539,74 +2061,167 @@ def handle_edit_submission(ack, body, view, client):
 
     ack()
     changes = apply_edit(task_id, task, validated)
+    notify_user(client, channel_id, editor_id, edit_confirmation_text(task_id, changes))
+    announce_reassignment(task_id, changes, editor_id)
 
-    if not changes:
-        text = f"No changes — task #{task_id} already matched what you specified."
-    else:
-        lines = [f"Task #{task_id} updated:"]
-        lines.extend(format_change(field, old, new) for field, old, new in changes)
-        text = "\n".join(lines)
 
-    notify_user(client, channel_id, editor_id, text)
+def task_action_context(body):
+    """The parts of a task button's block_actions payload the handlers need."""
+    action = body["actions"][0]
+    message = body.get("message") or {}
+    return {
+        "task_id": parse_task_id(action.get("value")),
+        "actor_id": body["user"]["id"],
+        "channel_id": (body.get("channel") or {}).get("id"),
+        "message_ts": message.get("ts"),
+        "message_text": message.get("text"),
+        "message_blocks": message.get("blocks"),
+        "in_list": (action.get("block_id") or "").startswith(LIST_ACTIONS_PREFIX),
+        "in_tasks_list": (action.get("block_id") or "").startswith(TASKS_LIST_ACTIONS_PREFIX),
+        "in_home": (body.get("view") or {}).get("type") == "home",
+    }
+
+
+def update_task_message(client, ctx, respond, task, reminder_text, reminder_blocks, list_blocks):
+    """After a button changed a task, update the message it was pressed in, so a stale
+    button can't be pressed again: a reminder is replaced whole, a report item just has
+    its own blocks swapped, and a /tasks list or the Home tab is re-rendered.
+    Best-effort."""
+    try:
+        if ctx["in_home"]:
+            publish_home(client, ctx["actor_id"])
+        elif ctx["in_tasks_list"]:
+            text, blocks = build_tasks_list(task["assignee_id"], ctx["actor_id"])
+            respond(replace_original=True, text=text, blocks=blocks)
+        elif ctx["in_list"]:
+            if ctx["message_ts"] and ctx["message_blocks"]:
+                client.chat_update(
+                    channel=ctx["channel_id"], ts=ctx["message_ts"],
+                    text=ctx["message_text"] or reminder_text,
+                    blocks=replace_list_item(ctx["message_blocks"], ctx["task_id"], list_blocks),
+                )
+        else:
+            client.chat_update(
+                channel=ctx["channel_id"], ts=ctx["message_ts"],
+                text=reminder_text, blocks=reminder_blocks,
+            )
+    except Exception:
+        logger.exception("Failed to update the message for task #%s", ctx["task_id"])
+
+
+def _get_task_or_notify(client, ctx):
+    task = get_task(ctx["task_id"]) if ctx["task_id"] is not None else None
+    if task is None:
+        notify_user(client, ctx["channel_id"], ctx["actor_id"], f"No task #{ctx['task_id']} found.")
+    return task
 
 
 @app.action("mark_done_btn")
-def handle_mark_done_action(ack, body, client):
+def handle_mark_done_action(ack, body, client, respond=None):
     ack()
-    task_id = int(body["actions"][0]["value"])
-    actor_id = body["user"]["id"]
-    channel_id = body["channel"]["id"]
-    message_ts = body["message"]["ts"]
-
-    task = get_task(task_id)
+    ctx = task_action_context(body)
+    task = _get_task_or_notify(client, ctx)
     if task is None:
-        notify_user(client, channel_id, actor_id, f"No task #{task_id} found.")
         return
+    task_id, actor_id = task["task_id"], ctx["actor_id"]
 
     # A double-tap (common on mobile) runs this handler twice concurrently; both calls
     # can pass the status check, but only one wins mark_done()'s atomic UPDATE. The loser
     # stops here instead of sending a second round of "marked done" DMs.
-    if task["status"] == "done" or not mark_done(task_id):
-        notify_user(client, channel_id, actor_id, f"Task #{task_id} is already marked done.")
+    if task["status"] not in ACTIVE_STATUSES or not mark_done(task_id):
+        notify_user(client, ctx["channel_id"], actor_id, closed_task_text(get_task(task_id)))
         return
 
-    # Replace the reminder message in place with a static, button-free confirmation so
-    # the action can't be repeated and finished tasks don't leave live buttons behind.
-    try:
-        client.chat_update(
-            channel=channel_id,
-            ts=message_ts,
-            text=f"Task #{task_id} marked done.",
-            blocks=[{
-                "type": "section",
-                "text": {
-                    "type": "mrkdwn",
-                    "text": f'✅ [{effective_priority(task, now_est().date())}] #{task_id} '
-                            f'{format_description(task["description"])} — marked done by <@{actor_id}>',
-                },
-            }],
-        )
-    except Exception:
-        logger.exception("Failed to update reminder message for task #%s after marking done", task_id)
+    # Replace the reminder (or list item) in place with a static, button-free
+    # confirmation so the action can't be repeated and finished tasks don't leave live
+    # buttons behind.
+    line = (
+        f'✅ [{effective_priority(task, now_est().date())}] #{task_id} '
+        f'{format_description(task["description"])} — marked done by <@{actor_id}>'
+    )
+    done_block = {"type": "section", "text": {"type": "mrkdwn", "text": line}}
+    update_task_message(client, ctx, respond, task, f"Task #{task_id} marked done.",
+                        [done_block], [done_block])
 
     notify_done(client, task, actor_id)
+
+
+@app.action("pending_task_btn")
+def handle_pending_action(ack, body, client, respond=None):
+    """Put a task on hold: no reminders until someone presses Resume. Anyone can."""
+    ack()
+    ctx = task_action_context(body)
+    task = _get_task_or_notify(client, ctx)
+    if task is None:
+        return
+    task_id, actor_id = task["task_id"], ctx["actor_id"]
+
+    if task["status"] != "open" or not set_pending(task_id):
+        notify_user(client, ctx["channel_id"], actor_id,
+                    closed_task_text(get_task(task_id), "pending"))
+        return
+
+    paused = get_task(task_id)
+    today = now_est().date()
+    blocks, _ = build_task_block(
+        paused["assignee_id"], paused, today, heading=f"⏸ Put on pending by <@{actor_id}>"
+    )
+    list_line = (
+        f'⏸ #{task_id} {format_description(paused["description"])} — '
+        f"put on pending by <@{actor_id}>"
+    )
+    update_task_message(client, ctx, respond, paused, f"Task #{task_id} is on pending.", blocks,
+                        build_task_list_item(paused, list_line))
+    notify_done(client, task, actor_id,
+                what=f"was put on pending by <@{actor_id}> — no reminders until it's resumed")
+
+
+@app.action("resume_task_btn")
+def handle_resume_action(ack, body, client, respond=None):
+    """Take a task off hold; it reminds again from the next hourly run."""
+    ack()
+    ctx = task_action_context(body)
+    task = _get_task_or_notify(client, ctx)
+    if task is None:
+        return
+    task_id, actor_id = task["task_id"], ctx["actor_id"]
+
+    if task["status"] != "pending" or not resume_task(task_id):
+        notify_user(client, ctx["channel_id"], actor_id,
+                    closed_task_text(get_task(task_id), "resume"))
+        return
+
+    resumed = get_task(task_id)
+    today = now_est().date()
+    blocks, _ = build_task_block(
+        resumed["assignee_id"], resumed, today, heading=f"▶️ Resumed by <@{actor_id}>"
+    )
+    list_line = (
+        f'▶️ #{task_id} {format_description(resumed["description"])} — '
+        f"resumed by <@{actor_id}>"
+    )
+    update_task_message(client, ctx, respond, resumed, f"Task #{task_id} resumed.", blocks,
+                        build_task_list_item(resumed, list_line))
+    notify_done(client, task, actor_id,
+                what=f"was resumed by <@{actor_id}> — reminders start again")
 
 
 @app.action("edit_task_btn")
 def handle_edit_action(ack, body, client):
     ack()
-    task_id = int(body["actions"][0]["value"])
+    task_id = parse_task_id(body["actions"][0]["value"])
     actor_id = body["user"]["id"]
-    channel_id = body["channel"]["id"]
+    # None in the App Home tab, which isn't a channel: confirmations then go by DM
+    channel_id = (body.get("channel") or {}).get("id")
 
-    task = get_task(task_id)
+    task = get_task(task_id) if task_id is not None else None
     if task is None:
         notify_user(client, channel_id, actor_id, f"No task #{task_id} found.")
         return
 
     client.views_open(
         trigger_id=body["trigger_id"],
-        view=build_edit_modal(task, json.dumps({"task_id": task_id, "channel_id": channel_id})),
+        view=build_edit_modal(task, edit_modal_metadata(task, channel_id)),
     )
 
 # unhandled listener errors ----------------------------------------------------------------
@@ -1658,12 +2273,77 @@ def handle_listener_error(error, body, respond, client):
 
 # hourly reminders ---------------------------------------------------------------------------
 
-def build_task_block(assignee_id, task, today_date):
+def _task_button(text, action_id, task_id, style=None):
+    button = {
+        "type": "button",
+        "text": {"type": "plain_text", "text": text},
+        "action_id": action_id,
+        "value": str(task_id),
+    }
+    if style:
+        button["style"] = style
+    return button
+
+
+def task_buttons(task):
+    """Done / Pending-or-Resume / Edit, for any message that shows one active task."""
+    task_id = task["task_id"]
+    if task_status(task) == "pending":
+        hold = _task_button("▶️ Resume", "resume_task_btn", task_id)
+    else:
+        hold = _task_button("⏸ Pending", "pending_task_btn", task_id)
+    return [
+        _task_button("✅ Done", "mark_done_btn", task_id, style="primary"),
+        hold,
+        _task_button("✏️ Edit", "edit_task_btn", task_id),
+    ]
+
+
+# A task shown as one item of a list (the weekly report's Pending section, /tasks) is
+# a section with block_id item_<id> plus an actions row item_actions_<id>. A button
+# pressed in such a row updates just that item, not the whole message.
+LIST_ACTIONS_PREFIX = "item_actions_"
+
+
+# /tasks items use their own prefix: that list is ephemeral, which chat.update can't
+# edit, so a press there re-renders the whole list through the response_url instead.
+TASKS_LIST_ACTIONS_PREFIX = "tasks_actions_"
+
+
+def build_task_list_item(task, line, kind="item"):
+    """kind "item" (report) or "tasks" (/tasks); see the two prefixes above."""
+    task_id = task["task_id"]
+    return [
+        {"type": "section", "block_id": f"{kind}_{task_id}",
+         "text": {"type": "mrkdwn", "text": line}},
+        {"type": "actions", "block_id": f"{kind}_actions_{task_id}",
+         "elements": task_buttons(task)},
+    ]
+
+
+def replace_list_item(blocks, task_id, new_blocks):
+    """`blocks` with task_id's list item (section + actions row) swapped for new_blocks."""
+    out, inserted = [], False
+    for block in blocks:
+        block_id = block.get("block_id")
+        if block_id in (f"item_{task_id}", f"{LIST_ACTIONS_PREFIX}{task_id}"):
+            if not inserted:
+                out.extend(new_blocks)
+                inserted = True
+            continue
+        out.append(block)
+    return out
+
+
+def build_task_block(assignee_id, task, today_date, heading=None):
     """One reminder message for one task: the list of Block Kit blocks to render (a
     section plus a Done/Edit actions row, so acting on the reminder needs no typing),
     plus the top-level `text` Slack uses for notification previews (mobile push,
     desktop banner, sidebar unread) — those are driven by `text`, not by the blocks,
-    so it has to name the task rather than just say "reminder"."""
+    so it has to name the task rather than just say "reminder".
+
+    `heading` (mrkdwn) replaces the plain assignee mention on the first line, for
+    messages that aren't routine reminders, such as the new-task notice."""
     eff_priority = effective_priority(task, today_date)
 
     section = {
@@ -1671,36 +2351,29 @@ def build_task_block(assignee_id, task, today_date):
         "text": {
             "type": "mrkdwn",
             "text": (
-                f"<@{assignee_id}>\n"
+                f"{heading or f'<@{assignee_id}>'}\n"
                 f'• [{eff_priority}] #{task["task_id"]} '
                 f'{format_description(task["description"])} — due {task["due_date"]}'
             ),
         },
     }
+    if task_status(task) == "pending":
+        section["text"]["text"] += "\n⏸ On pending — no reminders until someone resumes it."
     actions = {
         "type": "actions",
         "block_id": f"task_actions_{task['task_id']}",
-        "elements": [
-            {
-                "type": "button",
-                "text": {"type": "plain_text", "text": "✅ Done"},
-                "style": "primary",
-                "action_id": "mark_done_btn",
-                "value": str(task["task_id"]),
-            },
-            {
-                "type": "button",
-                "text": {"type": "plain_text", "text": "✏️ Edit"},
-                "action_id": "edit_task_btn",
-                "value": str(task["task_id"]),
-            },
-        ],
+        "elements": task_buttons(task),
     }
 
+    # The push preview is the only part many people read, so it says what the task is,
+    # not just its number. Top-level `text` is mrkdwn too, hence render_description().
+    preview = render_description(
+        truncate_description(task["description"], NOTIFICATION_DESCRIPTION_CHARS)
+    )
     if eff_priority == "BACKLOG":
-        summary = f'[BACKLOG] Task #{task["task_id"]} overdue — was due {task["due_date"]}'
+        summary = f'[BACKLOG] #{task["task_id"]} {preview} — overdue, was due {task["due_date"]}'
     else:
-        summary = f'[{eff_priority}] Task #{task["task_id"]} due {task["due_date"]}'
+        summary = f'[{eff_priority}] #{task["task_id"]} {preview} — due {task["due_date"]}'
 
     return [section, actions], summary
 
@@ -1935,16 +2608,53 @@ def sections_to_blocks(sections, budget=SECTION_TEXT_BUDGET):
     ]
 
 
+def pending_report_units(assignee_tasks, today_date):
+    """The report's Pending section as units of blocks that must stay together: a
+    heading, then one list item (line + Done/Resume/Edit buttons) per pending task, so
+    a paused task can be finished from the report without scrolling back to its
+    reminder. Empty (no section at all) when nothing is pending."""
+    units = []
+    for t in sorted((t for t in assignee_tasks if t["status"] == "pending"),
+                    key=lambda t: t["due_date"]):
+        try:
+            if effective_priority(t, today_date) == "BACKLOG":
+                when = f"overdue, was due {t['due_date']}"
+            else:
+                when = f"due {t['due_date']}"
+        except Exception:
+            logger.exception(
+                "Leaving task #%s out of the weekly report: unreadable due_date %r",
+                t["task_id"], t["due_date"],
+            )
+            continue
+        line = f'• [{t["priority"]}] #{t["task_id"]} {format_description(t["description"])} — {when}'
+        units.append(build_task_list_item(t, line))
+    if not units:
+        return []
+    heading = {"type": "section", "text": {"type": "mrkdwn", "text": (
+        f"⏸ *Pending ({len(units)})* — no reminders until resumed"
+    )}}
+    return [[heading]] + units
+
+
 def build_weekly_report_messages(assignee_tasks, window_start, today_date):
     """The report as a list of messages (each a list of blocks), split so no message
-    exceeds Slack's 50-block limit. Almost always exactly one message."""
-    blocks = sections_to_blocks(
+    exceeds Slack's 50-block limit. Almost always exactly one message. A pending task's
+    line and its buttons are never split across two messages."""
+    units = [[block] for block in sections_to_blocks(
         build_weekly_report_sections(assignee_tasks, window_start, today_date)
-    )
-    return [
-        blocks[i:i + MAX_BLOCKS_PER_MESSAGE]
-        for i in range(0, len(blocks), MAX_BLOCKS_PER_MESSAGE)
-    ]
+    )]
+    units += pending_report_units(assignee_tasks, today_date)
+
+    messages, current = [], []
+    for unit in units:
+        if current and len(current) + len(unit) > MAX_BLOCKS_PER_MESSAGE:
+            messages.append(current)
+            current = []
+        current.extend(unit)
+    if current:
+        messages.append(current)
+    return messages
 
 
 # when the weekly report fires — build_scheduler() uses these too, so the report
@@ -2010,6 +2720,50 @@ def send_weekly_reports():
     if failed:
         logger.warning("Weekly report failed for assignee(s): %s", ", ".join(failed))
 
+# daily backup ---------------------------------------------------------------------------
+#
+# tasks.db is the only copy of every task and registration. Once a day, copy it to
+# backups/tasks-YYYY-MM-DD.db next to main.py and keep the newest BACKUP_KEEP copies.
+# These sit on the same disk as the DB, so they cover a bad edit or a broken migration,
+# not losing the droplet — that needs off-server backups (e.g. DigitalOcean's).
+
+BACKUP_DIR = os.path.join(os.path.dirname(__file__), "backups")
+BACKUP_KEEP = 14
+BACKUP_HOUR = 3  # 3am ET: nobody is using the bot, and no reminders are sending
+BACKUP_FILE_RE = re.compile(r"^tasks-\d{4}-\d{2}-\d{2}\.db$")
+
+
+def backup_db():
+    """Copy the DB to today's backup file, then prune old ones. Uses SQLite's online
+    backup API, which gives a consistent copy even while the bot is writing — unlike
+    copying the file, which can catch a write half-done. Returns the backup's path."""
+    os.makedirs(BACKUP_DIR, exist_ok=True)
+    target = os.path.join(BACKUP_DIR, f"tasks-{now_est().strftime('%Y-%m-%d')}.db")
+    partial = target + ".partial"
+    source = sqlite3.connect(DB_PATH)
+    try:
+        dest = sqlite3.connect(partial)
+        try:
+            source.backup(dest)
+        finally:
+            dest.close()
+    finally:
+        source.close()
+    # write-then-rename: a crash mid-copy never leaves a truncated file under a real name
+    os.replace(partial, target)
+    prune_backups()
+    logger.info("Backed up the DB to %s (%d bytes)", target, os.path.getsize(target))
+    return target
+
+
+def prune_backups():
+    """Delete all but the newest BACKUP_KEEP backup files. Only touches files named like
+    a backup, so nothing else put in the folder is ever deleted."""
+    names = sorted(name for name in os.listdir(BACKUP_DIR) if BACKUP_FILE_RE.match(name))
+    for name in names[:-BACKUP_KEEP]:
+        os.remove(os.path.join(BACKUP_DIR, name))
+
+
 # entry point ---------------------------------------------------------------------------
 
 # How late (in seconds) a job may still start after its scheduled time. APScheduler
@@ -2040,6 +2794,17 @@ def build_scheduler():
         hour=WEEKLY_REPORT_HOUR,
         minute=0,
         id="weekly_report",
+        misfire_grace_time=WEEKLY_MISFIRE_GRACE_SECONDS,
+        coalesce=True,
+    )
+
+    # daily at 3am in EST/EDT
+    scheduler.add_job(
+        backup_db,
+        trigger="cron",
+        hour=BACKUP_HOUR,
+        minute=0,
+        id="daily_backup",
         misfire_grace_time=WEEKLY_MISFIRE_GRACE_SECONDS,
         coalesce=True,
     )

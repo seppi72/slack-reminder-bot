@@ -1,12 +1,203 @@
 # Changelog
 
 Every TaskBot release, newest first. Versions follow [Semantic Versioning](https://semver.org):
-bug fixes bump the patch number. The running version is `__version__` in `main.py`, and the
+bug fixes bump the patch number, and new features or behavior changes bump the minor
+number. The running version is `__version__` in `main.py`, and the
 bot logs it at startup (`TaskBot vX.Y.Z starting`). Each version has a matching git tag
-(`vX.Y.Z`). Item IDs such as B6 refer to `MAINTENANCE_REVIEW.md`.
+(`vX.Y.Z`). Item IDs such as B6 or M1 refer to `MAINTENANCE_REVIEW.md`.
 
 Every version deploys the usual way (pull, then `pm2 restart taskbot`) unless its entry says
 otherwise. Versions with extra deploy steps also have an entry in `HANDOFF.md`.
+
+## 1.15.0
+
+- **App Home tab.** Clicking TaskBot in the Slack sidebar and opening **Home** shows your
+  own open and pending tasks with Done, Pending or Resume, and Edit buttons, so a pending
+  task can be finished without typing or scrolling.
+  - The tab is published on `app_home_opened` (`publish_home()`, `build_home_view()`) and
+    reuses the `/tasks` list (`build_tasks_list(..., kind="home")`).
+  - A button pressed in the tab republishes it with `views.publish`. Replies that would
+    have been ephemeral go by DM, since the tab has no channel.
+  - The Edit button no longer assumes it was pressed inside a channel.
+- **Needs one-time Slack config:** turn on the Home tab and the `app_home_opened` bot event.
+  No new scopes. See `HANDOFF.md`.
+- Added `tests/test_app_home.py`. The test harness now records `@app.event` handlers.
+
+## 1.14.0
+
+- **M12: daily database backups.** `tasks.db` was the only copy of all state.
+  - A new job, `daily_backup`, runs at 3am ET every day, weekends included. It copies the
+    DB with SQLite's online backup API (consistent even mid-write) to
+    `backups/tasks-YYYY-MM-DD.db`, writing to a `.partial` file first and renaming it.
+  - It keeps the newest 14 (`BACKUP_KEEP`). Pruning only deletes files named
+    `tasks-YYYY-MM-DD.db`, so other files in `backups/` are never touched.
+  - `backups/` is git-ignored.
+  - The copies are on the same disk as the DB. Off-server backups (for example
+    DigitalOcean's) are still recommended; see `HANDOFF.md`.
+- Added `tests/test_backup.py` and a scheduler test for the new job.
+
+## 1.13.0
+
+- **M1: `/tasks [@person]`.** Task ids only appeared in reminders and reports, so finding
+  one meant scrolling back. `/tasks` privately lists your own open and pending tasks, and
+  `/tasks @person` lists theirs (`build_tasks_list()`).
+  - Open tasks come first, most urgent first (overdue, then HIGH/MEDIUM/LOW, then due
+    date), followed by pending ones. A deferred task says when its reminders start. An
+    unregistered person's list says so.
+  - Each task has its Done, Pending or Resume, and Edit buttons. Pressing one refreshes
+    the list in place through the response URL, because an ephemeral message can't be
+    edited with `chat.update`.
+  - At most 20 tasks are shown (`TASK_LIST_LIMIT`), with a note saying how many more
+    there are, to stay under Slack's 50-block limit.
+- **Needs a one-time Slack config step:** register `/tasks` as a slash command. See
+  `HANDOFF.md`.
+- Added `tests/test_tasks_list.py`.
+
+## 1.12.0
+
+- **Pending: put a task on hold.** New task status `pending` and two new buttons.
+  - Every reminder now has ✅ Done, ⏸ Pending and ✏️ Edit. Pressing Pending stops all
+    reminders for the task, even once it's overdue. The reminder updates in place to show
+    it's on pending, with ✅ Done, ▶️ Resume and ✏️ Edit.
+  - ▶️ Resume reopens the task and clears `last_reminded_at`, so it reminds from the next
+    hourly run.
+  - Anyone can press either button. The assignee and creator, whichever didn't press it,
+    get a DM.
+  - A pending task can still be marked done (button or `/done`), cancelled or edited.
+  - The weekly report has a new **Pending** section, shown only when something is pending,
+    with Done/Resume/Edit buttons on each task. Pressing one updates only that line of the
+    report. A task's line and its buttons are never split across messages.
+  - Old reminder messages keep their Done/Edit buttons; only new ones get Pending.
+- Status changes now share one guarded `UPDATE` helper, and the "why didn't that work"
+  reply depends on which button was pressed (`closed_task_text(task, action)`).
+- Added `tests/test_pending.py`.
+
+## 1.11.0
+
+- **M4: `/cancel <task_id>`.** Marking a task done was the only way to get rid of one, which
+  inflated "Completed this week". `/cancel` sets the status to `cancelled` (`cancel_task()`).
+  - A cancelled task never reminds, is left out of the weekly report, and can't be marked
+    done. `/done` and the Done button now say "was cancelled" instead of "already marked
+    done" for one (`closed_task_text()`).
+  - Only the assignee, the creator or an admin can cancel (`can_cancel()`).
+  - The assignee and creator, whichever didn't run it, get a DM, like `/done`.
+  - Atomic like `mark_done()`: of two racing closes, exactly one wins.
+- **Needs a one-time Slack config step:** register `/cancel` as a slash command. See
+  `HANDOFF.md`.
+- Added `tests/test_cancel.py`.
+
+## 1.10.0
+
+- **M6: a task can be reassigned.** Before, reassigning meant marking the task done and
+  creating a new one, which lost its id and history.
+  - Typed: `/edit 42 assignee:@person` (a picked mention or a plain `@username`).
+  - Edit form: a new person picker at the top, pre-filled with the current assignee.
+  - Only the assignee, the task's creator or an admin may change the assignee
+    (`can_reassign()`). Everyone can still edit the other fields.
+  - The new assignee gets the task posted in their channel with Done/Edit buttons
+    ("🔁 Task reassigned to @new from @old by @editor"). The old assignee's channel gets a
+    one-line note. The reminder clock restarts, and the post to the new channel counts as
+    the first reminder.
+  - Reassigning to someone who isn't registered works, and the confirmation warns about it.
+  - Forms opened before this version, without the picker, still save.
+- Added `tests/test_reassign.py`. One Step 2 parser test pinned `assignee:` as not editable
+  and was updated.
+
+## 1.9.0
+
+- **M2: the assignee hears about a new task right away.** Before, they heard nothing until
+  the first reminder, which a `remind:` date could put days away. Creating a task (typed or
+  from the form) now posts "🆕 New task for @person from @creator" into the assignee's
+  channel, with the usual Done and Edit buttons (`announce_new_task()`).
+  - The notice counts as the first reminder: it stamps `last_reminded_at`, so a HIGH task
+    isn't posted again at the top of the hour. A task whose `remind_from` is still in the
+    future is announced but not stamped.
+  - No notice for an unregistered assignee. The creator gets the v1.8.0 warning instead.
+  - A failed notice is logged and never fails the `/addtask`.
+  - `build_task_block()` takes an optional `heading` for this.
+- More tests in `tests/test_task_creation.py`.
+
+## 1.8.0
+
+- **M3: warn when the assignee isn't registered.** A task for someone without a
+  registration channel never reminds and never shows in a report, and only a server log
+  said why. The `/addtask` confirmation, typed or from the form, now ends with a warning
+  that names the person and says an admin needs to `/register` them. The task is still
+  created. Both paths now build their confirmation with one function,
+  `task_created_text()`.
+- Added `tests/test_task_creation.py`.
+
+## 1.7.0
+
+- **M10: due dates in the past are rejected.** A mistyped year (`2025-` for `2026-`) used to
+  create a task that was overdue from the start and nagged every hour. Now typed `/addtask`,
+  the add-task form, typed `/edit` and the edit form all refuse a due date before today
+  (Eastern Time), with `past_due_error()` as the single rule. Today is allowed. Restating an
+  overdue task's current due date is not an error, so its other fields can still be edited.
+- Added `tests/test_past_due.py`.
+
+## 1.6.0
+
+- **M11: the edit form no longer overwrites other people's changes.** The form submits every
+  field, and every field used to be written back, so a form left open could revert an edit
+  someone made in the meantime.
+  - The form now carries the values it opened with (`edit_modal_metadata()`), and only the
+    fields the person changed are applied. The description is compared by SHA-256
+    fingerprint, because `private_metadata` is capped at 3000 characters.
+  - If a changed field was also changed by someone else, to a different value, since the
+    form opened, the form shows an inline error on that field and writes nothing.
+  - Forms opened before this version (no stored original values) still work as before.
+- Added `tests/test_edit_conflicts.py`. Two modal tests now check only the metadata keys
+  they care about.
+
+## 1.5.0
+
+- **M5: a remind date can be removed.** Before, a task's `remind_from` could be changed but
+  never unset.
+  - Typed: `/edit 42 remind_from:none` (or `remind:none`, or an empty `remind_from:`).
+  - Edit form: a new **Clear remind date** checkbox, shown only when the task has a remind
+    date. A Slack date picker can't be emptied once it has a date, so a blank picker still
+    means "keep it".
+  - Clearing doesn't reset the reminder clock. The task follows its normal cadence from the
+    next run.
+  - Confirmations show an unset value as `(none)` on both sides of the arrow.
+- More tests in `tests/test_edit_fields.py`.
+
+## 1.4.0
+
+- **M9: reminder notifications say what the task is.** A reminder's top-level `text`,
+  which Slack shows in phone pushes and desktop banners, used to be just
+  `[HIGH] Task #12 due 2026-08-20`. It is now
+  `[HIGH] #12 Call vendor about renewal — due 2026-08-20`, with the description cut to 80
+  characters (`NOTIFICATION_DESCRIPTION_CHARS`) and escaped like every other render, so it
+  can't ping `@channel`.
+- Added `tests/test_notifications.py`.
+
+## 1.3.0
+
+- **M7: `/edit` accepts `remind:`.** `/addtask` calls the deferred-reminder date `remind:`,
+  but `/edit` only knew `remind_from:`. `/edit 42 remind:2026-08-15` now works the same as
+  `remind_from:` (`EDIT_FIELD_ALIASES`). The old spelling still works.
+- Added `TaskBotTestCase` to `tests/support.py`, a shared base for handler tests, and
+  `tests/test_edit_fields.py`.
+
+## 1.2.0
+
+- **S2 (second half): admin-only channel commands.** Behavior change. `/register`,
+  `/unregister` and `/freechannel` now refuse anyone who isn't `OWNER_ID` or in
+  `TEAM_LEADER_IDS` (`is_admin()`, `reject_non_admin()`). The check runs before anything
+  else, including the usage text. Check `.env` before deploying; see `HANDOFF.md`.
+- Added `tests/test_admin.py`. The registration and `/freechannel` tests now run as an admin.
+
+## 1.1.0
+
+- **B5: MEDIUM reminds twice a day, and weekends are silent.** Behavior change.
+  - MEDIUM's interval is now 6 hours instead of 12. Reminders only send on the 09:00–20:00
+    runs, so 12 hours never fit twice and MEDIUM was effectively once a day, the same as
+    LOW. It is now 9am and 3pm.
+  - No reminders on Saturday or Sunday, for any priority, overdue tasks included
+    (`WEEKEND_WEEKDAYS`). The Friday report is unaffected.
+- Added `tests/test_cadence.py`, which simulates whole days of hourly runs.
 
 ## 1.0.23
 

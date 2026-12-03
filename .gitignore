@@ -12,3 +12,6 @@ tasks.db-shm
 # per-machine Claude Code state
 .claude/settings.local.json
 .claude/worktrees/
+
+# daily DB backups (see backup_db in main.py)
+backups/
