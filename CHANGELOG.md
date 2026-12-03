@@ -1,0 +1,304 @@
+# Changelog
+
+Every TaskBot release, newest first. Versions follow [Semantic Versioning](https://semver.org):
+bug fixes bump the patch number. The running version is `__version__` in `main.py`, and the
+bot logs it at startup (`TaskBot vX.Y.Z starting`). Each version has a matching git tag
+(`vX.Y.Z`). Item IDs such as B6 refer to `MAINTENANCE_REVIEW.md`.
+
+Every version deploys the usual way (pull, then `pm2 restart taskbot`) unless its entry says
+otherwise. Versions with extra deploy steps also have an entry in `HANDOFF.md`.
+
+## 1.0.23
+
+- **H5: small cleanups.**
+  - The `/unregister` rename handler computed an `error_code` and never used it. A failed
+    rename (which leaves the channel name taken) was logged but not mentioned in the reply.
+    The reply now gives the Slack error code and says to run `/freechannel <name>`.
+  - Renamed the `/addtask` handler from `handle_task` to `handle_addtask`.
+  - The unused `force_refresh` parameter was already removed in 1.0.11.
+- Added `/unregister` rename tests to `tests/test_registration.py`.
+
+## 1.0.22
+
+- **H4: Step 3 has full test coverage.** Tests only; no code changes. Earlier versions
+  already added tests for edit and add-task submissions, confirmations and the Done button.
+  `tests/test_step3_modals.py` now also covers:
+  - a bare `/addtask` opening its modal;
+  - the Edit button opening the edit modal, and its missing-task reply;
+  - the edit modal pre-filling from the task;
+  - inline errors for each required field in both modals, with nothing written;
+  - a blank remind date keeping the existing one;
+  - a priority change from the modal resetting the cadence;
+  - a task that vanishes before submit.
+
+## 1.0.21
+
+- **H3: docs brought up to date.** Docs only; no code changes.
+  - Renamed `claude.md` to `CLAUDE.md`. Case-sensitive systems, such as the Linux droplet
+    and CI, look for the uppercase name.
+  - `CLAUDE.md` no longer claims there's no test suite. It now explains how to run the tests,
+    how `tests/support.py` works, and the release routine (`__version__`, CHANGELOG, tag,
+    HANDOFF only for extra deploy steps).
+  - `HANDOFF.md`: fixed the stale "only Step 1 is done" intro, and added the missing Step 3
+    entry (modals and buttons, including the one-time "Interactivity & Shortcuts" step).
+  - `readme.md`: added a "Forms and buttons" section, which was entirely missing, and a
+    "Tests" section. Setup now includes the Interactivity step, and its numbering no longer
+    skips 3.
+
+## 1.0.20
+
+- **E1: the hourly job makes fewer DB round trips.** It loads all registrations once per
+  run instead of running one query per assignee, and stamps `last_reminded_at` through one
+  shared connection instead of opening one per task. Each stamp still commits immediately
+  after its own post, so the partial-failure guarantees are unchanged.
+  `mark_reminded()` takes an optional `conn`.
+- Added DB-access tests to `tests/test_robustness.py`. They cover the bounded connection
+  count, and check that each stamp is committed before the next post.
+
+## 1.0.19
+
+- **R9: a `/register` race no longer crashes silently and leaves an unexplained channel.**
+  Two concurrent `/register` runs for the same person both passed the "already registered?"
+  check and both created a channel. The second insert then raised `IntegrityError`, the
+  user got no reply, and the new channel was orphaned. The loser now replies with what
+  happened: which channel the person is actually registered to, which new channel is
+  unlinked, and to archive it by hand and then use `/freechannel` to reuse its name. As
+  agreed, nothing is archived automatically.
+- The welcome message in a new registration channel now lists who actually ended up in it,
+  minus TaskBot itself, instead of everyone the bot tried to invite. The "⚠️ Not added" list
+  is sorted.
+- Added race and welcome tests to `tests/test_registration.py`.
+
+## 1.0.18
+
+- **R8: an unexpected error now gets a reply instead of silence.** Every handler acks first,
+  so an exception after that ended the request with no reply. Examples are a Slack API error
+  from `views_open`, `users.list` or `chat_postEphemeral`, or a DB error. A global
+  `@app.error` handler, `handle_listener_error()`, now logs the exception with the payload
+  type and Slack error code. It replies "Sorry — something went wrong (`<code>`)" through
+  `respond` for slash commands, and through `notify_user()` for buttons and modals (using
+  the modal's channel from `private_metadata`). This was verified against a real Bolt `App`:
+  the handler receives `body`, `respond` and `client` for both commands and actions.
+- The remaining raw `chat_postEphemeral` calls in the Done and Edit button handlers now use
+  `notify_user()`.
+- New `slack_error_code()` helper. `tests/support.py` records `@app.error`.
+- Added `tests/test_error_handling.py`.
+
+## 1.0.17
+
+- **R6: odd task ids get a usage reply instead of silence.** `/done ²` passed `isdigit()` and
+  then crashed in `int()`. A 25-digit id crashed `sqlite3` with `OverflowError`. Both
+  happened after `ack()`, so the user saw nothing. A shared `parse_task_id()` accepts only
+  1–12 ASCII digits, and `/done`, the bare-id `/edit <id>` path and `EDIT_TASK_ID_RE` all use
+  it.
+- Added `tests/test_task_ids.py`.
+
+## 1.0.16
+
+- **R5: an unset `OWNER_ID` no longer causes a bogus warning.** The invite set kept `""` when
+  `OWNER_ID` was empty. `""` was sent to Slack and then always reported back as
+  "⚠️ Not added: <@>". Empty ids are now dropped, and the invite list is sorted so it's
+  deterministic.
+- Added invite-list tests to `tests/test_registration.py`.
+
+## 1.0.15
+
+- **R3: double-tapping Done no longer sends duplicate notifications.** The Done button and
+  `/done` checked the status, then ignored `mark_done()`'s result. Two concurrent clicks
+  (Bolt runs actions in a thread pool) could both pass the check and both send "marked
+  done" DMs. Now only the call that wins `mark_done()`'s atomic
+  `UPDATE … AND status = 'open'` confirms and notifies. The other replies "already marked
+  done". The button's ephemeral replies go through `notify_user()`.
+- Added Done-button and `/done` race tests to `tests/test_step3_modals.py`.
+
+## 1.0.14
+
+- **S1: descriptions can no longer ping a whole channel, and are stored in one encoding.**
+  - A description containing `<!here>`, `<!channel>`, `<!everyone>` or a user-group mention
+    was posted verbatim into every reminder, so it really notified everyone in the channel,
+    hourly for HIGH and overdue tasks. Rendering now shows these as plain text such as
+    `@here`. User mentions, channel mentions and links stay live.
+  - Typed commands can arrive with `&`, `<` and `>` entity-escaped, while modal input
+    arrives raw, so stored descriptions were a mix. A typed `R&D` reopened in the edit modal
+    as `R&amp;D`. Every input path now runs `normalize_description()`, so the DB holds plain
+    text only.
+  - Every message that shows a description now goes through `format_description()`
+    (truncate, then escape). This covers reminders, the Done update, `notify_done` DMs, the
+    `/done` and `/addtask` confirmations, edit confirmations and the weekly report.
+- New `_migrate_data()` step 1 decodes existing descriptions once, tracked in
+  `PRAGMA user_version`. **Extra deploy step:** back up `tasks.db` first. See `HANDOFF.md`,
+  "v1.0.14".
+- Typed `/edit` and the edit modal share a single `format_change()` for confirmation lines.
+- Added `tests/test_descriptions.py`.
+
+## 1.0.13
+
+- **R10: email-based `/register` and `/unregister` work when Slack auto-links the email.**
+  With "Escape channels, users, and links" on, Slack can send a typed email as
+  `<mailto:a@b.com|a@b.com>`. That contains two `@` characters and matched neither pattern,
+  so the command replied "Couldn't parse". `unwrap_mailto()` strips the wrapper before
+  matching. A plain email works as before, and the stored registration email is the bare
+  address.
+- Added `tests/test_registration.py`.
+
+## 1.0.12
+
+- **R7: modal confirmations are no longer lost.** A form submission has no `response_url`,
+  so the "Task #N created" or "updated" confirmation went out as an ephemeral message in the
+  channel where the slash command was typed. That fails when the channel is a DM or one the
+  bot isn't in. The task was still saved, but the user was never told and might create it
+  again. A new `notify_user()` helper tries the ephemeral first and falls back to a bot DM.
+  It is used for the add-task confirmation and for every edit-modal reply, including when
+  the modal carries no channel at all.
+- `tests/test_step3_modals.py` now also covers `/addtask` modal submission and the DM
+  fallback.
+
+## 1.0.11
+
+- **R4: a plain `@username` can no longer silently resolve to the wrong person.**
+  - The member cache now maps each name to the set of member ids using it. If several
+    active members share a name, `/addtask`, `/register` and `/unregister` list the
+    candidates and ask for a dropdown mention instead of picking whoever came last in
+    `users.list`.
+  - Deactivated users, bots and Slackbot are left out of the cache, so a deactivated
+    account can't shadow an active one with the same name.
+  - Errors from `users.list` now get a reply instead of failing silently.
+- **E3: fewer `users.list` calls.** A cold-cache miss used to page through the workspace
+  twice. It now pages once. After that, a miss refreshes the cache at most once every 60
+  seconds (`USER_CACHE_MIN_REFRESH_SECONDS`), so a run of typos can't rate-limit this Tier 2
+  method.
+- The three copies of the "couldn't find member" reply are now one helper,
+  `resolve_username_or_reply()`. Removed the unused `force_refresh` parameter.
+- Added `tests/test_username_resolution.py`.
+
+## 1.0.10
+
+- **R2: a late scheduled run is no longer silently dropped.** APScheduler 3.x lets a job
+  start at most 1 second late by default, so a briefly busy thread pool or a VM pause could
+  skip a whole week's report. The weekly job may now start up to 1 hour late and the hourly
+  job up to 5 minutes late. Both coalesce missed runs into one.
+- The weekly report window now starts at the scheduled slot (`latest_report_slot(now)`
+  minus 7 days) instead of at `now` minus 7 days. A late start therefore can't shift the
+  window and drop tasks completed just after last week's report.
+  `WEEKLY_REPORT_WEEKDAY` and `WEEKLY_REPORT_HOUR` drive both the cron job and the window.
+- Scheduler setup moved into `build_scheduler()` so it can be tested. Added
+  `tests/test_scheduler.py`.
+
+## 1.0.9
+
+- **R1: Slack rate limits are retried.** By default `slack_sdk` retries only connection
+  errors. An HTTP 429 failed the call outright, and a HIGH reminder then waited an hour for
+  the next run. `configure_client()` adds a `RateLimitErrorRetryHandler` (2 retries, honouring
+  Slack's `Retry-After`) to the app's client at startup. This matters most on Fridays at
+  18:00, when the hourly reminders and the weekly reports post to the same channels at the
+  same time.
+- Added `tests/test_slack_client.py`.
+
+## 1.0.8
+
+- **H2: `.gitignore` covers the database.** `tasks.db`, which holds every task and
+  registration, wasn't ignored, so a `git add -A` after a local run would have committed it.
+  The ignore list now has `tasks.db` and its `-journal`, `-wal` and `-shm` side files.
+- Replaced the `.claude.md` entry, which matched no file. It now ignores per-machine Claude
+  Code state: `.claude/settings.local.json` and `.claude/worktrees/`.
+
+## 1.0.7
+
+- **H1: dependencies are pinned.** `requirements.txt` now lists `slack_bolt==1.30.0`,
+  `slack_sdk==3.43.0`, `APScheduler==3.11.3` and `python-dotenv==1.2.2`. It used to list
+  `dotenv`, a different PyPI package, and pinned nothing. An unpinned install would break
+  the bot once APScheduler 4 ships, because 4 removes `BackgroundScheduler`.
+- **Extra deploy step:** reinstall the requirements into the interpreter PM2 uses. See
+  `HANDOFF.md`, "v1.0.7".
+
+## 1.0.6
+
+- **S2 (non-decision half): `/freechannel` only touches channels TaskBot created.** It used
+  to search public and private channels and rename any exact name match the bot was a
+  member of, including channels TaskBot never made. It now searches private channels only,
+  because `/register` has always created private ones. It also refuses any channel whose
+  `creator` isn't the bot. The bot's user id comes from `auth.test` once and is cached
+  (`get_bot_user_id()`).
+- **E2: `/freechannel` no longer pages through the whole workspace.** It searches with
+  `users.conversations`, which lists only the bot's own channels (archived ones included,
+  Tier 3), instead of `conversations.list` (Tier 2). It needs no new scopes: `groups:read`
+  covers private channels.
+- Still open, waiting on an owner decision: who may run `/register`, `/unregister` and
+  `/freechannel` (S2, first half).
+- Added `tests/test_freechannel.py`.
+
+## 1.0.5
+
+- **B4: one malformed task row can no longer stop reminders for everyone.** The hourly job
+  parses every open task before posting anything. One unreadable value used to raise out of
+  the whole job, so nobody got reminders, every hour. Examples are a legacy
+  `'YYYY-MM-DD HH:MM'` due date, a bad `remind_from` or `last_reminded_at`, or an unknown
+  priority. Now:
+  - Each task's eligibility check (`is_due_for_reminder()`) runs in its own try/except. A bad
+    row is logged at ERROR with its `task_id` and values, then skipped and never stamped.
+  - Building a reminder's blocks counts as part of posting it, so a failure there is
+    reported like a failed post.
+  - Sorting by priority no longer raises on an unknown value. Those tasks sort last
+    (`UNKNOWN_PRIORITY_RANK`).
+  - A naive (offset-less) `last_reminded_at` is read as Eastern Time instead of crashing on
+    the subtraction.
+  - The weekly report has the same per-task guard. A bad row is left out of that person's
+    report, and the rest still posts.
+- `_migrate_columns()` now also adds `priority` (defaulting to `MEDIUM`). Commit `e186c35`
+  added it to `CREATE TABLE` without a migration. The production DB already has the column,
+  so on the droplet this is a no-op.
+- Added `tests/test_robustness.py`.
+
+## 1.0.4
+
+- **B3: weekend completions now appear in a weekly report.** "Completed this week" used to
+  start at Monday 00:00, but the report posts Friday at 18:00. Anything completed between
+  Friday 18:00 and Sunday night fell between two reports and never showed up. The window is
+  now "since the previous report": the last 7 days, starting last Friday at 6pm. It keeps
+  6pm across DST switches.
+- The report title shows the window, for example `Weekly Report — Aug 07, 6pm to Aug 14`.
+- `readme.md` and `CLAUDE.md` describe the new window.
+
+## 1.0.3
+
+- **B2: the weekly report no longer fails for people with many tasks.** The whole report used
+  to go into one section block. Slack caps a section at 3000 characters, so anyone with about
+  35 or more tasks got `invalid_blocks` and no report at all. The report is now packed into
+  several section blocks, each heading starting a new one, and every block stays under 2900
+  characters. If it needs more than 50 blocks (Slack's per-message cap), it is posted as
+  several messages, labelled "(1/2)" and so on, spaced like the hourly reminders.
+- Descriptions are now shown at most 500 characters long (with "…") inside reminder blocks,
+  the Done-button confirmation and the weekly report. The full text is still stored. Without
+  this cap, one very long description could exceed a block's limit by itself, and that
+  task's reminder would fail every hour.
+- `build_weekly_report_text()` is replaced by `build_weekly_report_sections()`,
+  `sections_to_blocks()` and `build_weekly_report_messages()`.
+- Added `tests/test_weekly_report.py`.
+
+## 1.0.2
+
+- **B1: the edit modal now shows its "remind date" error inline.** When a submitted edit had
+  `remind_from` after `due`, the handler named the error block `remind_from_block`. The
+  modal's block is actually `remind_block`, so Slack rejected the error response and the user
+  saw a generic failure. A new `EDIT_FIELD_BLOCKS` map gives every editable field its real
+  block id.
+- Added `tests/test_step3_modals.py`, which covers edit-modal submission.
+
+## 1.0.1
+
+- **B6: test suite is green again.** Two cases in
+  `tests/test_step2_edit.py` still expected `/edit <id>` to reply with a usage error. Since
+  Step 3, a bare task id opens the edit modal, so those cases crashed with
+  `KeyError: 'trigger_id'`. They now live in a new `BareTaskIdOpensModalTests` class, which
+  checks that the modal opens with the right `private_metadata` and that an unknown id still
+  replies "No task #N found".
+- Added `tests/support.py`, a shared harness. It imports `main.py` without Slack and
+  records the real `@app.command`, `@app.view` and `@app.action` handlers. Both test modules
+  now import `main` through it, so tests for modals and buttons can reach their handlers.
+- Added `__version__` to `main.py`, and the startup log line now includes it.
+- Run the tests with `.venv/bin/python -m unittest discover -s tests -p "test_*.py"`.
+
+## 1.0.0
+
+Baseline: the code as of commit `081e209` (Steps 1–3: per-task reminders, `/edit`, and the
+mobile-friendly modals and Done/Edit buttons). Tagged retroactively.

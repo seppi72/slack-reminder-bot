@@ -2,8 +2,10 @@
 
 One section per change, newest appended at the bottom. Each entry covers what changed, why it
 changed, how to verify it before it goes near production, how to deploy it to the droplet, and
-how to back it out if it misbehaves. Four changes are planned in this round; only Step 1 is
-done so far.
+how to back it out if it misbehaves. Steps 1–3 were the original feature round, which became
+v1.0.0. Versioned entries (`vX.Y.Z`) come from the maintenance releases. Only versions whose
+deploy needs more than pull + `pm2 restart taskbot` get an entry here. `CHANGELOG.md` lists
+every version.
 
 ## Step 1: Per-task notifications
 
@@ -158,3 +160,144 @@ As with Step 1, there's no database rollback — no new column, no schema change
 no undoing either: with the code rolled back, `/edit` simply has no handler and Slack reports it
 as unrecognized again, which is harmless. Leaving it registered means a re-deploy doesn't need
 the manual admin step a second time.
+
+## Step 3: Mobile-friendly modals and reminder buttons
+
+**What changed**
+
+`/addtask` with no arguments opens a form: a user picker, a description box, date pickers
+for the due and remind dates, and a priority select. `/edit <task_id>` with no
+`field:value` pairs opens the same kind of form, pre-filled from the task. Typed usage of
+both commands is unchanged. Every reminder message now also carries "✅ Done" and
+"✏️ Edit" buttons. Done marks the task done, replaces the message with a button-free
+confirmation, and DMs the creator or assignee like `/done` does. Edit opens the edit form.
+
+The edit form runs the same `validate_edit_fields()`/`apply_edit()` as the typed `/edit`.
+Those two functions were pulled out of the command handler for this, so there's one set of
+rules. Form validation errors show inline under the field. No database columns were added.
+
+**Why**
+
+Typing quoted descriptions and `YYYY-MM-DD` dates by hand is error-prone on a phone. The
+form and the buttons make the common actions (create, edit, mark done) a few taps.
+
+**How to test before deploying to the droplet**
+
+`tests/test_step3_modals.py` (added in the v1.0.x maintenance round) covers opening the edit
+form, validating and applying form submissions, the confirmations, and the Done button.
+Manually: run `/addtask` with nothing after it, fill in the form, and confirm the task is
+created. Then wait for (or trigger) a reminder and use its Done and Edit buttons.
+
+**Deploy steps**
+
+1. **Enable interactivity first.** Go to [api.slack.com/apps](https://api.slack.com/apps),
+   open this app, then **Interactivity & Shortcuts**, and turn it on. Socket Mode needs no
+   Request URL. This is a one-time manual step. Without it, Slack silently drops the
+   modal-open requests and form submissions, and the buttons do nothing. No new OAuth scopes
+   are needed.
+2. Pull, then `pm2 restart taskbot`.
+3. With `pm2 logs taskbot` tailing, open each form once and click a reminder's buttons.
+
+**Rollback**
+
+Check out the previous version and restart. There's no schema change. With the code rolled
+back, the buttons on reminder messages already posted stop responding, which is harmless.
+Interactivity can stay enabled.
+
+## v1.0.7: Pinned dependencies
+
+**What changed**
+
+`requirements.txt` now pins exact versions: `slack_bolt==1.30.0`, `slack_sdk==3.43.0`,
+`APScheduler==3.11.3` and `python-dotenv==1.2.2`. It used to list `dotenv`, which is a
+different PyPI package from `python-dotenv`, and pinned nothing at all. No code changed.
+
+**Why**
+
+Without pins, every fresh `pip install` picks up whatever is newest. APScheduler 4 is a
+breaking rewrite that removes `BackgroundScheduler`, so once it ships, an unpinned install
+would leave the bot unable to start. The pinned versions are the ones the test suite runs
+against. All of them support the droplet's Python 3.12.
+
+**How to test before deploying to the droplet**
+
+Run the suite locally: `.venv/bin/python -m unittest discover -s tests -p "test_*.py"`.
+
+**Deploy steps**
+
+On the droplet, plain `pip freeze` showed none of these packages, so `pip` there is not the
+environment the bot runs in. Install into the environment PM2 actually uses:
+
+1. `pm2 describe taskbot`. Note the `interpreter` path (for example `python3`, or a venv's
+   `.../bin/python`).
+2. Check what that interpreter has now:
+   `<interpreter> -m pip freeze | grep -iE 'slack|apscheduler|dotenv'`.
+3. Pull the change.
+4. `<interpreter> -m pip install -r requirements.txt`. If pip refuses with
+   `externally-managed-environment` (Ubuntu's system Python), the bot's packages were
+   probably installed some other way. Stop and check how before forcing anything.
+5. Smoke-test the imports:
+   `<interpreter> -c "import slack_bolt, slack_sdk, apscheduler, dotenv; print('ok')"`.
+6. `pm2 restart taskbot`, then `pm2 logs taskbot`. Look for `TaskBot v1.0.7 starting`.
+
+**Rollback**
+
+Reinstall the versions you noted in step 2 with
+`<interpreter> -m pip install slack_bolt==<old> slack_sdk==<old> APScheduler==<old> python-dotenv==<old>`,
+then `pm2 restart taskbot`. There is nothing to undo in the database.
+
+## v1.0.14: Description storage and rendering
+
+**What changed**
+
+Task descriptions are now stored as plain text and escaped only when the bot posts them.
+Typed slash-command text can arrive with `&`, `<` and `>` entity-escaped (`&amp;` and so
+on), while modal text arrives raw, so the DB held a mix of both. Every input path now
+decodes those entities before saving. Every message that shows a description now escapes it
+for Slack's mrkdwn format. User mentions, channel mentions and links still work. `<!here>`,
+`<!channel>`, `<!everyone>` and user-group mentions are shown as plain `@here`-style text
+that notifies nobody.
+
+The first start on v1.0.14 runs a **one-time data migration**. It decodes the entities in
+existing descriptions (for example `R&amp;D` becomes `R&D`) and records that it ran by
+setting SQLite's `PRAGMA user_version` to 1. It never runs again after that.
+
+**Why**
+
+A description containing `<!here>` or `<!channel>` was posted verbatim. Slack treats that as
+a real mention, so every reminder for that task notified the assignee, both team leaders and
+the owner. For HIGH and overdue tasks that is every hour. Separately, a task created by
+typing `R&D` opened in the edit modal as the literal `R&amp;D`.
+
+The fix doesn't depend on whether Slack escapes slash-command text. If it does, the
+migration and the input decoding fix the stored text. If it doesn't, both are no-ops, and
+render-time escaping is correct either way.
+
+**How to test before deploying to the droplet**
+
+- `tests/test_descriptions.py`. It covers decoding, rendering, the migration (applied once
+  and only once), the edit-modal round trip, and checks that no reminder, report, Done
+  update or notification ever contains `<!`.
+- On a copy of the production DB, on the droplet in the bot's directory (the real `.env` is
+  needed, because importing `main` makes Bolt verify the token with `auth.test`):
+  `cp tasks.db /tmp/tasks-test.db`, then
+  `<interpreter> -c "import main; main.DB_PATH='/tmp/tasks-test.db'; main.init_db()"`. This
+  migrates the copy only and doesn't start the bot. Then
+  `sqlite3 /tmp/tasks-test.db "PRAGMA user_version; SELECT task_id, description FROM tasks WHERE description LIKE '%&%';"`
+  should show `1` and no leftover `&amp;`, `&lt;` or `&gt;`.
+
+**Deploy steps**
+
+1. Back up the DB first, because the migration rewrites rows:
+   `sqlite3 tasks.db ".backup tasks-before-v1.0.14.db"`.
+2. Pull, then `pm2 restart taskbot`.
+3. `pm2 logs taskbot`. Confirm `TaskBot v1.0.14 starting` and no exceptions.
+4. `sqlite3 tasks.db "PRAGMA user_version;"` should print `1`.
+
+**Rollback**
+
+Check out the previous version and restart. Older code reads the decoded descriptions fine;
+at worst, a description containing a raw `<` renders oddly. For a byte-for-byte rollback of
+the data too, stop the bot and restore the backup from step 1
+(`cp tasks-before-v1.0.14.db tasks.db`). That loses any tasks created or changed since the
+deploy.

@@ -27,22 +27,16 @@ from datetime import datetime, timedelta
 from unittest import mock
 from zoneinfo import ZoneInfo
 
-REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-if REPO_ROOT not in sys.path:
-    sys.path.insert(0, REPO_ROOT)
+TESTS_DIR = os.path.dirname(os.path.abspath(__file__))
+if TESTS_DIR not in sys.path:
+    sys.path.insert(0, TESTS_DIR)
 
-# main.py reads these at import time and immediately constructs a slack_bolt App,
-# which by default calls Slack's auth.test to validate the token. Set dummy
-# tokens (load_dotenv() does not override values already in the environment) and
-# stub out App so importing main never touches the network or the real .env
-# credentials.
-os.environ["SLACK_BOT_TOKEN"] = "xoxb-test-token-not-real"
-os.environ["SLACK_APP_TOKEN"] = "xapp-test-token-not-real"
+# main.py reads its tokens at import time and immediately constructs a slack_bolt
+# App. support.load_main() sets dummy tokens and stubs out App (and the Socket Mode
+# handler) so importing main never touches the network or the real .env credentials.
+from support import load_main  # noqa: E402
 
-with mock.patch("slack_bolt.App"), mock.patch(
-    "slack_bolt.adapter.socket_mode.SocketModeHandler"
-):
-    import main
+main = load_main()
 
 EST_TZ = ZoneInfo("America/New_York")
 

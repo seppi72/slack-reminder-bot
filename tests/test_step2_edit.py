@@ -28,6 +28,7 @@ Run from the repo root:
 """
 
 import inspect
+import json
 import os
 import sqlite3
 import sys
@@ -37,71 +38,22 @@ from datetime import datetime, timedelta
 from unittest import mock
 from zoneinfo import ZoneInfo
 
-REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-if REPO_ROOT not in sys.path:
-    sys.path.insert(0, REPO_ROOT)
+TESTS_DIR = os.path.dirname(os.path.abspath(__file__))
+if TESTS_DIR not in sys.path:
+    sys.path.insert(0, TESTS_DIR)
 
-# main.py reads these at import time and immediately constructs a slack_bolt App,
-# which by default calls Slack's auth.test to validate the token. Set dummy
-# tokens (load_dotenv() does not override values already in the environment) so
-# importing main never touches the network or the real .env credentials.
-os.environ["SLACK_BOT_TOKEN"] = "xoxb-test-token-not-real"
-os.environ["SLACK_APP_TOKEN"] = "xapp-test-token-not-real"
+# main.py reads its tokens at import time and immediately constructs a slack_bolt
+# App. support.load_main() sets dummy tokens and swaps App for a recorder that keeps
+# the real handler functions, so importing main never touches the network or the
+# real .env credentials, and `@app.command("/edit")` still yields the real function.
+from support import get_handler, load_main  # noqa: E402
 
-_COMMAND_HANDLERS = {}
-
-
-class _RecordingApp:
-    """Stand-in for `slack_bolt.App` that keeps the real handler functions.
-
-    Patching `App` with a plain MagicMock (as test_step1_reminders.py does) is
-    enough to import main.py, but it also means `@app.command("/edit")` returns
-    a mock, so `main.handle_edit` would be a mock rather than the function under
-    test. This fake records each decorated function under its command name and
-    hands the function straight back.
-    """
-
-    def __init__(self, *args, **kwargs):
-        self.client = mock.MagicMock()
-
-    def command(self, command_name):
-        def decorator(func):
-            _COMMAND_HANDLERS[command_name] = func
-            return func
-
-        return decorator
-
-    def __getattr__(self, name):
-        # any other Bolt decorator/attribute main.py might grow (event, action, …)
-        return mock.MagicMock()
-
-
-with mock.patch("slack_bolt.App", _RecordingApp), mock.patch(
-    "slack_bolt.adapter.socket_mode.SocketModeHandler"
-):
-    import main
+main = load_main()
 
 
 def get_command_handler(command_name):
     """The function registered for a slash command, or None if there isn't one."""
-    if command_name in _COMMAND_HANDLERS:
-        return _COMMAND_HANDLERS[command_name]
-
-    # main may already have been imported by another test module (running the
-    # whole tests/ directory in one process) with a plain MagicMock App, in
-    # which case the decorators were recorded on that mock instead. Recover the
-    # function from its call history: every `app.command(name)` returns the same
-    # child mock, which is then called with the handler, so the two call lists
-    # line up in registration order.
-    register = getattr(main.app, "command", None)
-    if not isinstance(register, mock.Mock):
-        return None
-    names = [c.args[0] for c in register.call_args_list if c.args]
-    funcs = [c.args[0] for c in register.return_value.call_args_list if c.args]
-    for name, func in zip(names, funcs):
-        if name == command_name and callable(func):
-            return func
-    return None
+    return get_handler("command", command_name)
 
 
 def sleep_patcher():
@@ -878,8 +830,8 @@ class BadCommandInputTests(EditCommandTestBase):
             "banana due:2026-09-01",
             "",
             "   ",
-            f"{task_id}",
-            f"{task_id} ",
+            # a bare task id (f"{task_id}") is NOT malformed since Step 3 — it opens
+            # the edit modal instead; see BareTaskIdOpensModalTests.
             f"{task_id} hello there",
             f"{task_id} status:done",
             f"{task_id} blah due:2026-09-01",
@@ -909,6 +861,64 @@ class BadCommandInputTests(EditCommandTestBase):
         result = call_handler(self.handler, command)
 
         self.assertTrue(result.text.strip())
+
+
+class BareTaskIdOpensModalTests(EditCommandTestBase):
+    """Step 3: `/edit <task_id>` with no field:value pairs opens a pre-filled modal
+    instead of replying with a usage error."""
+
+    def setUp(self):
+        super().setUp()
+        self.views_open = self._start_patch(
+            mock.patch.object(main.app.client, "views_open")
+        )
+
+    def edit_with_trigger(self, text):
+        command = {
+            "text": text,
+            "user_id": OUTSIDER,
+            "user_name": "tester",
+            "channel_id": "C_TEST",
+            "command": "/edit",
+            "trigger_id": "trigger-123",
+        }
+        return call_handler(self.handler, command)
+
+    def test_existing_task_opens_the_edit_modal(self):
+        task_id = self.seed_task()
+
+        for text in (f"{task_id}", f"{task_id} ", f"  {task_id}"):
+            with self.subTest(text=text):
+                self.views_open.reset_mock()
+                self.edit_with_trigger(text)
+
+                self.views_open.assert_called_once()
+                kwargs = self.views_open.call_args.kwargs
+                self.assertEqual(kwargs["trigger_id"], "trigger-123")
+                self.assertEqual(kwargs["view"]["callback_id"], "edit_task_modal")
+
+    def test_modal_carries_task_id_and_channel_in_private_metadata(self):
+        task_id = self.seed_task()
+
+        self.edit_with_trigger(f"{task_id}")
+
+        metadata = json.loads(self.views_open.call_args.kwargs["view"]["private_metadata"])
+        self.assertEqual(metadata, {"task_id": task_id, "channel_id": "C_TEST"})
+
+    def test_missing_task_replies_not_found_and_opens_nothing(self):
+        result = self.edit_with_trigger("9999")
+
+        self.views_open.assert_not_called()
+        self.assertIn("9999", result.text)
+        self.assertRegex(result.text, r"(?i)no task")
+
+    def test_bare_id_leaves_the_task_unchanged(self):
+        task_id = self.seed_task()
+        before = self.row(task_id)
+
+        self.edit_with_trigger(f"{task_id}")
+
+        self.assert_unchanged(task_id, before)
 
 
 if __name__ == "__main__":

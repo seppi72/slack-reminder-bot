@@ -12,13 +12,28 @@ is a single file, `main.py`.
 ## Commands
 
 ```bash
-pip install -r requirements.txt   # slack_bolt, apscheduler, dotenv (python-dotenv)
+pip install -r requirements.txt   # pinned: slack_bolt, slack_sdk, APScheduler 3.x, python-dotenv
 python main.py                    # run the bot (Socket Mode — no public URL needed)
 ```
 
 Production is run under PM2: `pm2 start main.py --interpreter python3 --name taskbot`.
 
-There is no test suite, linter, or build step in this repo.
+Tests (stdlib `unittest`, no extra dependencies; no linter or build step):
+
+```bash
+.venv/bin/python -m unittest discover -s tests -p "test_*.py"   # whole suite
+.venv/bin/python -m unittest tests/test_weekly_report.py -v     # one module
+```
+
+Every test module imports `main` through `tests/support.py` (`load_main()`). It sets dummy
+tokens and swaps `slack_bolt.App` for a recorder, so importing never touches the network or the
+real `.env`, and `get_handler(kind, name)` returns the real `@app.command`/`@app.view`/
+`@app.action`/`@app.error` functions. Tests use a real temporary SQLite DB (patch `main.DB_PATH`)
+and a mocked Slack client, and assert on rows and posted payloads. Every fix should come with a
+regression test.
+
+Releases: bump `__version__` in `main.py`, add a `CHANGELOG.md` entry, and tag `vX.Y.Z`. Add a
+`HANDOFF.md` entry only when deploying takes more than pull + `pm2 restart taskbot`.
 
 Required `.env` (next to `main.py`; copy `.env.example` as a starting point). Every
 workspace-identifying value — tokens, channel/user IDs — lives here, never hardcoded in
@@ -47,14 +62,35 @@ incomplete — check `.env` first when `/register` misbehaves.
 
 Everything lives in `main.py`, organized into clearly marked sections (search for the `# ---`
 banner comments): config, priority, non-working hours, command parsing, DB, interactive
-components (modals & buttons), slash commands, hourly reminders, weekly report, entry point.
+components (modals & buttons), slash commands, unhandled listener errors, hourly reminders,
+weekly report, entry point.
+
+**Errors after `ack()`**: every handler acks first, so an exception after that would otherwise
+end the request with no reply. Bolt sends any exception a listener raises to the global
+`@app.error` handler, `handle_listener_error()`. It logs the exception and tells the user
+something went wrong: through `respond` for slash commands, or through `notify_user()`
+(an ephemeral, falling back to a DM) for buttons and modals. Handlers therefore only need
+their own try/except where they can do something more specific, as with the existing
+`SlackApiError` replies.
 
 **Storage**: SQLite at `tasks.db` (created next to `main.py`), two tables — `tasks` and
 `registrations`. `init_db()` creates both and then runs `_migrate_columns()`, which
 `ALTER TABLE`s in any columns added since the table was first created. This means upgrading a
 deployment is just a restart, never a manual migration — new columns must be added to
 `_migrate_columns()`, not just the `CREATE TABLE` statement, or existing production DBs won't
-pick them up.
+pick them up. One-time *data* fixes go in `_migrate_data()` instead, as numbered
+`if version < N` steps tracked in SQLite's `PRAGMA user_version`. Never edit a step that has
+shipped, because production has already run it.
+
+**Task descriptions** are stored as plain text and escaped only when rendered. Every input
+path (typed `/addtask`, typed `/edit`, both modals) runs `normalize_description()`, which
+decodes the `&lt; &gt; &amp;` entities slash-command text can arrive with. Every place that
+puts a description into a message runs `format_description()`: it truncates to
+`MAX_RENDERED_DESCRIPTION_CHARS` and escapes for mrkdwn. User mentions, channel mentions and
+links stay live. Special mentions (`<!here>`, `<!channel>`, `<!everyone>`, `<!subteam^…>`)
+become inert `@here`-style text, because otherwise a reminder would ping the whole channel on
+every run. The edit modal's `initial_value` uses the stored plain text directly, since
+`plain_text_input` is not mrkdwn. A new render site must use `format_description()`.
 
 **Registration model**: a person must be `/register`ed (one real private Slack channel per
 assignee, tracked in `registrations` keyed by `assignee_id`) before their tasks generate
@@ -67,7 +103,11 @@ structured input — `MENTION_RE`/`REST_RE` for `/addtask`, `REGISTER_RE`/`PERSO
 `/register`, etc. A person reference can be a real Slack mention, a plain `@username`, or an
 email; plain usernames are resolved via `resolve_username()` against `_user_cache`, an
 in-memory cache of the workspace's member list that lazily refreshes on first use and on cache
-misses (new members, renamed handles).
+misses (new members, renamed handles), but at most once per `USER_CACHE_MIN_REFRESH_SECONDS`
+(`users.list` is Tier 2). Each name maps to a *set* of ids, and deactivated users and bots are
+skipped. A name shared by several active members raises `AmbiguousUsername` rather than picking
+one. Handlers call `resolve_username_or_reply()`, which turns not-found, ambiguous and Slack
+errors into a reply.
 
 **Task editing** (`/edit <task_id> field:value [field:value ...]`): editable fields are
 `description`, `due`, `priority`, `remind_from`; no permission check (anyone can edit any task,
@@ -100,7 +140,8 @@ are additive. Modal submissions are handled by `@app.view("addtask_modal")` and
 valid edit — a modal field error surfaces inline via `ack(response_action="errors", ...)`
 rather than a chat reply. Both modals carry the invoking channel (and, for edits, the task id)
 through `private_metadata` as JSON, since a view submission payload has no `channel_id` of its
-own; the confirmation posts back as a `chat_postEphemeral` into that channel. Every reminder
+own; the confirmation posts back as a `chat_postEphemeral` into that channel, falling back to
+a bot DM (`notify_user()`) when that channel is a DM or one the bot isn't in. Every reminder
 message (`build_task_block()`) also gets a "✅ Done" / "✏️ Edit" actions row — `mark_done_btn`
 reuses `mark_done()` and a shared `notify_done()` helper (also used by `/done`) and replaces the
 message via `chat_update` so the buttons can't be double-clicked; `edit_task_btn` opens the same
@@ -128,6 +169,11 @@ double-remind the tasks that already posted or block the ones after it.
 
 **Weekly report** (`send_weekly_reports`, scheduled Fridays 6pm ET): one message per registered
 person in their own channel, split into completed-this-week / backlog-overdue / still-to-do.
+"This week" means since the previous report (the scheduled slot one week before the latest
+one, `latest_report_slot(now) - 7 days`, i.e. last Friday 6pm), not since Monday — a Monday
+start dropped weekend completions from every report. The window is anchored to the schedule,
+not to `now`, because the job may start up to an hour late (`WEEKLY_MISFIRE_GRACE_SECONDS`).
+`WEEKLY_REPORT_WEEKDAY`/`WEEKLY_REPORT_HOUR` drive both the cron job and the window.
 Deliberately has no `@mentions` since it's posted into the person's own private channel.
 
 **Timezone**: all scheduling and date logic is Eastern Time (`EST_TZ` / `now_est()`), including

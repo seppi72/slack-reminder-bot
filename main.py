@@ -12,7 +12,11 @@ from zoneinfo import ZoneInfo
 from slack_bolt import App
 from slack_bolt.adapter.socket_mode import SocketModeHandler
 from slack_sdk.errors import SlackApiError
+from slack_sdk.http_retry.builtin_handlers import RateLimitErrorRetryHandler
 from apscheduler.schedulers.background import BackgroundScheduler
+
+# Bumped once per release; see CHANGELOG.md for what each version changed.
+__version__ = "1.0.23"
 
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger("task-bot")
@@ -63,12 +67,32 @@ SLACK_APP_TOKEN = os.environ["SLACK_APP_TOKEN"]
 
 app = App(token=SLACK_BOT_TOKEN)
 
+# How many times one Web API call is retried after an HTTP 429, honouring Slack's
+# Retry-After header each time.
+RATE_LIMIT_MAX_RETRIES = 2
+
+
+def configure_client(client):
+    """slack_sdk's default retry handlers only cover connection errors, so a 429 used to
+    fail the call outright — a HIGH reminder then waited a whole hour for the next run.
+    Add a rate-limit retry, once (safe to call again)."""
+    if not any(isinstance(h, RateLimitErrorRetryHandler) for h in client.retry_handlers):
+        client.retry_handlers.append(
+            RateLimitErrorRetryHandler(max_retry_count=RATE_LIMIT_MAX_RETRIES)
+        )
+
+
+configure_client(app.client)
+
 # priority ---------------------------------------------------------------------------
 
 VALID_PRIORITIES = {"HIGH", "MEDIUM", "LOW"}
 DEFAULT_PRIORITY = "MEDIUM"
 
 PRIORITY_RANK = {"BACKLOG": 0, "HIGH": 1, "MEDIUM": 2, "LOW": 3}
+# sort position for a priority value that isn't in PRIORITY_RANK (a legacy or
+# hand-edited row) — last, rather than a KeyError that aborts the whole sort.
+UNKNOWN_PRIORITY_RANK = len(PRIORITY_RANK)
 
 # static_select options shared by the /addtask and /edit modals (order = HIGH -> LOW,
 # matching PRIORITY_RANK's urgency ordering).
@@ -107,6 +131,82 @@ REMINDER_JITTER_BUFFER = timedelta(minutes=5)
 # to roughly 1 message/second/channel, so wait this long between consecutive posts
 # to the same channel.
 REMINDER_POST_DELAY_SECONDS = 1.1
+
+
+# Slack Block Kit limits: a section block's text is capped at 3000 characters and a
+# message at 50 blocks — exceed either and chat.postMessage fails with invalid_blocks,
+# so the whole message is lost. SECTION_TEXT_BUDGET leaves headroom under the 3000.
+SECTION_TEXT_BUDGET = 2900
+MAX_BLOCKS_PER_MESSAGE = 50
+# A task description is rendered at most this long inside a block (the full text stays
+# in the DB), so a single task line can never blow a section's limit on its own.
+MAX_RENDERED_DESCRIPTION_CHARS = 500
+
+
+def truncate_description(description, limit=MAX_RENDERED_DESCRIPTION_CHARS):
+    if len(description) <= limit:
+        return description
+    return description[: limit - 1].rstrip() + "…"
+
+
+# Task descriptions: stored as PLAIN text, escaped only when rendered.
+#
+# Slash-command text can arrive with &, < and > HTML-escaped (Slack's mrkdwn encoding),
+# while modal input always arrives raw — so storing input as-is left the DB with two
+# encodings (a typed "R&D" pre-filled the edit modal as "R&amp;D"). Every input path
+# runs normalize_description() so the DB only ever holds plain text, and every mrkdwn
+# render site runs format_description().
+#
+# Rendering also neutralizes Slack's special mentions (<!here>, <!channel>,
+# <!everyone>, <!subteam^…>): posted verbatim they really notify, and a reminder
+# re-posts its description every hour. User mentions, channel mentions and links are
+# kept working.
+_ENTITY_DECODES = (("&lt;", "<"), ("&gt;", ">"), ("&amp;", "&"))  # &amp; last, so
+# "&amp;lt;" decodes once to "&lt;", not twice to "<"
+_ANGLE_SEQUENCE_RE = re.compile(r"<[^<>]*>")
+_KEPT_SEQUENCE_RE = re.compile(
+    r"^<(?:@[UW][A-Z0-9]+|#C[A-Z0-9]+|(?:https?|mailto):[^\s|>]+)(?:\|[^>]*)?>$"
+)
+_SPECIAL_MENTION_RE = re.compile(r"^<!(?P<name>[a-z]+)(?:\^[^|>]*)?(?:\|(?P<label>[^>]*))?>$")
+
+
+def normalize_description(text):
+    """Decode Slack's &lt; &gt; &amp; entities, so a description is stored as the plain
+    text the person typed whichever way it came in."""
+    for entity, char in _ENTITY_DECODES:
+        text = text.replace(entity, char)
+    return text
+
+
+def _escape_mrkdwn(text):
+    return text.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+
+
+def render_description(description):
+    """A stored (plain-text) description as safe mrkdwn: & < > escaped, user/channel
+    mentions and links kept as live control sequences, and special mentions turned into
+    inert text (<!here> -> "@here", <!subteam^S1|@design> -> "@design")."""
+    out, pos = [], 0
+    for match in _ANGLE_SEQUENCE_RE.finditer(description):
+        out.append(_escape_mrkdwn(description[pos:match.start()]))
+        token = match.group(0)
+        special = _SPECIAL_MENTION_RE.match(token)
+        if _KEPT_SEQUENCE_RE.match(token):
+            out.append(token)
+        elif special:
+            out.append(_escape_mrkdwn(special.group("label") or f"@{special.group('name')}"))
+        else:
+            out.append(_escape_mrkdwn(token))
+        pos = match.end()
+    out.append(_escape_mrkdwn(description[pos:]))
+    return "".join(out)
+
+
+def format_description(description):
+    """How a description appears in any message: truncated, then rendered. Escaping can
+    grow the text up to 5x (& -> &amp;), so 500 raw chars stay under a section's
+    3000-char limit."""
+    return render_description(truncate_description(description))
 
 
 def effective_priority(task, today_date):
@@ -152,6 +252,18 @@ PERSON_TOKEN_RE = re.compile(
     r'^(?:<@(?P<user_id>\w+)(?:\|[^>]*)?>|@(?P<username>[A-Za-z0-9_.\-]+)'
     r'|(?P<email>[^@\s]+@[^@\s]+\.[^@\s]+))$'
 )
+# With "Escape channels, users, and links" on for a slash command, Slack auto-links a
+# typed email and sends it as <mailto:a@b.com|a@b.com>. That has two @s and matches
+# neither EMAIL_RE nor PERSON_TOKEN_RE's email group, so unwrap it first.
+MAILTO_RE = re.compile(r'^<mailto:(?P<email>[^|>]+)(?:\|[^>]*)?>$')
+
+
+def unwrap_mailto(token):
+    """'<mailto:a@b.com|a@b.com>' -> 'a@b.com'; anything else is returned unchanged."""
+    match = MAILTO_RE.match(token)
+    return match.group("email") if match else token
+
+
 # Slack channel name rules: lowercase, no spaces/periods, letters/numbers/hyphens/underscores, max 80 chars.
 CHANNEL_NAME_RE = re.compile(r'^[a-z0-9][a-z0-9_-]{0,79}$')
 # /unregister takes just a single person reference — either a mention or an email —
@@ -170,7 +282,23 @@ EDIT_FIELD_COLUMNS = {
 }
 EDIT_FIELD_NAMES = set(EDIT_FIELD_COLUMNS)
 
-EDIT_TASK_ID_RE = re.compile(r'^\s*(?P<task_id>\d+)\s+(?P<fields>\S.*)$', re.DOTALL)
+# A task id is 1-12 ASCII digits. re.ASCII matters: without it \d also matches other
+# Unicode digits, and str.isdigit() is even True for "²", which int() then rejects. The
+# length cap keeps it far below SQLite's 64-bit INTEGER limit, which sqlite3 otherwise
+# reports as an OverflowError.
+TASK_ID_PATTERN = r"\d{1,12}"
+TASK_ID_RE = re.compile(TASK_ID_PATTERN, re.ASCII)
+
+
+def parse_task_id(text):
+    """'42' -> 42; anything that isn't a plain task id (after stripping) -> None."""
+    match = TASK_ID_RE.fullmatch((text or "").strip())
+    return int(match.group(0)) if match else None
+
+
+EDIT_TASK_ID_RE = re.compile(
+    rf'^\s*(?P<task_id>{TASK_ID_PATTERN})\s+(?P<fields>\S.*)$', re.DOTALL | re.ASCII
+)
 # A field only starts at the beginning of the fields text or right after whitespace,
 # so `description:` isn't matched inside some longer word.
 EDIT_FIELD_RE = re.compile(
@@ -210,15 +338,48 @@ def parse_edit_command(text):
     return int(head.group("task_id")), fields
 
 
-_user_cache = {"by_username": {}, "fetched_at": None}
+# Plain-@username lookups. by_username maps a lowercased handle / display name / real
+# name to the SET of member ids using it, because those names aren't unique: two people
+# can share a display name, and last-one-wins would silently pick the wrong person.
+_user_cache = {"by_username": {}, "fetched_at": None}  # fetched_at: time.monotonic()
+
+# A cache miss triggers a refresh (new member, renamed handle) — but users.list is
+# Tier 2 (~20 calls/min) and pages through the whole workspace, so don't refresh again
+# on a miss within this many seconds of the last refresh. Otherwise a few typos in a
+# row could rate-limit it for everyone.
+USER_CACHE_MIN_REFRESH_SECONDS = 60
+
+
+class AmbiguousUsername(Exception):
+    """A plain @username matches more than one active member."""
+
+    def __init__(self, username, user_ids):
+        super().__init__(f"@{username} matches {len(user_ids)} members")
+        self.username = username
+        self.user_ids = sorted(user_ids)
+
+
+_bot_identity = {"user_id": None}
+
+
+def get_bot_user_id():
+    """TaskBot's own Slack user id (from auth.test), fetched once and cached — it never
+    changes for the life of the token. Raises SlackApiError if auth.test fails."""
+    if _bot_identity["user_id"] is None:
+        _bot_identity["user_id"] = app.client.auth_test()["user_id"]
+    return _bot_identity["user_id"]
 
 
 def _refresh_user_cache():
-    by_username = {}
+    by_username = defaultdict(set)
     cursor = None
     while True:
         resp = app.client.users_list(cursor=cursor, limit=200)
         for member in resp.get("members", []):
+            # deactivated accounts and bots can't be assignees, and a deactivated
+            # account sharing a name with an active one must not shadow (or tie with) it
+            if member.get("deleted") or member.get("is_bot") or member.get("id") == "USLACKBOT":
+                continue
             profile = member.get("profile", {})
             candidates = {
                 member.get("name"),
@@ -228,28 +389,65 @@ def _refresh_user_cache():
                 profile.get("real_name_normalized"),
             }
             for name in candidates:
-                if name:
-                    by_username[name.strip().lower()] = member["id"]
+                if name and name.strip():
+                    by_username[name.strip().lower()].add(member["id"])
         cursor = resp.get("response_metadata", {}).get("next_cursor")
         if not cursor:
             break
-    _user_cache["by_username"] = by_username
-    _user_cache["fetched_at"] = datetime.now()
+    _user_cache["by_username"] = dict(by_username)
+    _user_cache["fetched_at"] = time.monotonic()
 
 
-def resolve_username(username, force_refresh=False):
-    """Look up a Slack user ID from a plain @username. Refreshes cache on miss."""
+def resolve_username(username):
+    """Look up a Slack user ID from a plain @username. Returns None if nobody matches,
+    raises AmbiguousUsername if several members do, and raises SlackApiError if
+    users.list fails. Refreshes the cache on a miss, at most once per
+    USER_CACHE_MIN_REFRESH_SECONDS."""
     key = username.strip().lstrip("@").lower()
 
-    if not _user_cache["by_username"] or force_refresh:
+    refreshed = False
+    if _user_cache["fetched_at"] is None:
         _refresh_user_cache()
+        refreshed = True
 
-    user_id = _user_cache["by_username"].get(key)
+    user_ids = _user_cache["by_username"].get(key)
+    if not user_ids and not refreshed:
+        # Cache may be stale (new member, renamed handle) — refresh once and retry,
+        # unless it was refreshed moments ago (then a miss is just a typo).
+        if time.monotonic() - _user_cache["fetched_at"] >= USER_CACHE_MIN_REFRESH_SECONDS:
+            _refresh_user_cache()
+            user_ids = _user_cache["by_username"].get(key)
+
+    if not user_ids:
+        return None
+    if len(user_ids) > 1:
+        raise AmbiguousUsername(key, user_ids)
+    return next(iter(user_ids))
+
+
+def resolve_username_or_reply(username, respond):
+    """resolve_username() for a slash command: returns the user id, or replies with
+    why it couldn't (not found / ambiguous / Slack error) and returns None."""
+    try:
+        user_id = resolve_username(username)
+    except AmbiguousUsername as e:
+        respond(
+            f"`@{username}` matches more than one member "
+            f"({', '.join(f'<@{uid}>' for uid in e.user_ids)}). "
+            "Select the right person from the mention dropdown instead of typing the name."
+        )
+        return None
+    except SlackApiError as e:
+        error_code = e.response.get("error") if e.response else str(e)
+        logger.exception("users_list failed while resolving @%s", username)
+        respond(f"Slack API error looking up `@{username}`: `{error_code}`")
+        return None
     if user_id is None:
-        # Cache may be stale (new member, renamed handle) — refresh once and retry.
-        _refresh_user_cache()
-        user_id = _user_cache["by_username"].get(key)
-
+        respond(
+            f"Couldn't find a Slack member matching `@{username}`. "
+            "Double check the spelling, or try selecting them from the "
+            "mention dropdown again."
+        )
     return user_id
 
 # DB ---------------------------------------------------------------------------
@@ -293,6 +491,7 @@ def init_db():
     conn.commit()
     conn.close()
     _migrate_columns()
+    _migrate_data()
 
 
 def _migrate_columns():
@@ -300,6 +499,10 @@ def _migrate_columns():
     so a production DB from before this change doesn't break on the next deploy."""
     conn = get_conn()
     existing_cols = {row["name"] for row in conn.execute("PRAGMA table_info(tasks)").fetchall()}
+    # priority was added to CREATE TABLE (commit e186c35) without a migration, so a DB
+    # created before then would lack it. SQLite allows NOT NULL here because of the default.
+    if "priority" not in existing_cols:
+        conn.execute("ALTER TABLE tasks ADD COLUMN priority TEXT NOT NULL DEFAULT 'MEDIUM'")
     if "completed_at" not in existing_cols:
         conn.execute("ALTER TABLE tasks ADD COLUMN completed_at TEXT")
     if "remind_from" not in existing_cols:
@@ -307,6 +510,31 @@ def _migrate_columns():
     if "last_reminded_at" not in existing_cols:
         conn.execute("ALTER TABLE tasks ADD COLUMN last_reminded_at TEXT")
     conn.commit()
+    conn.close()
+
+
+def _migrate_data():
+    """One-time data fixes, each applied once and tracked in SQLite's own
+    PRAGMA user_version (0 on any DB created before this existed). Add a new step as the
+    next `if version < N` block; never edit an old one, since it has already run on
+    production. Columns still go in _migrate_columns()."""
+    conn = get_conn()
+    version = conn.execute("PRAGMA user_version").fetchone()[0]
+
+    if version < 1:
+        # Descriptions are stored as plain text from 1.0.14 on (see
+        # normalize_description); decode the Slack entities older typed ones kept.
+        rows = conn.execute("SELECT task_id, description FROM tasks").fetchall()
+        for row in rows:
+            normalized = normalize_description(row["description"])
+            if normalized != row["description"]:
+                conn.execute(
+                    "UPDATE tasks SET description = ? WHERE task_id = ?",
+                    (normalized, row["task_id"]),
+                )
+        conn.execute("PRAGMA user_version = 1")
+        conn.commit()
+
     conn.close()
 
 
@@ -421,6 +649,7 @@ def validate_edit_fields(task, raw_fields):
     for field, raw_value in raw_fields.items():
         value = (raw_value or "").strip()
         if field == "description":
+            value = normalize_description(value).strip()
             if not value:
                 return None, "description", "The `description` can't be empty."
         elif field == "priority":
@@ -454,6 +683,14 @@ def validate_edit_fields(task, raw_fields):
     return validated, None, None
 
 
+def format_change(field, old, new):
+    """One '• field: old -> new' line of an edit confirmation (typed /edit and modal)."""
+    if field == "description":
+        old, new = format_description(old), format_description(new)
+    cadence_note = " (reminder cadence reset)" if field == "priority" else ""
+    return f"• {field}: {old if old is not None else '(none)'} -> {new}{cadence_note}"
+
+
 def apply_edit(task_id, task, validated):
     """Write only the fields that actually differ from the task's current values (a field
     resubmitted with its existing value is a no-op, same as the typed /edit command), reset
@@ -482,30 +719,43 @@ def apply_edit(task_id, task, validated):
     return changes
 
 
-def mark_reminded(task_ids, when_iso):
+def mark_reminded(task_ids, when_iso, conn=None):
     """Stamp last_reminded_at on a batch of tasks right after a reminder for
     them was successfully posted, so the next hourly run knows to wait out
-    that priority's interval before including them again."""
+    that priority's interval before including them again.
+
+    Commits before returning either way. Pass `conn` to reuse one connection across
+    many calls (the hourly job does); without it, one is opened and closed here."""
     if not task_ids:
         return
-    conn = get_conn()
-    conn.executemany(
-        "UPDATE tasks SET last_reminded_at = ? WHERE task_id = ?",
-        [(when_iso, task_id) for task_id in task_ids],
-    )
-    conn.commit()
-    conn.close()
+    own_conn = conn is None
+    if own_conn:
+        conn = get_conn()
+    try:
+        conn.executemany(
+            "UPDATE tasks SET last_reminded_at = ? WHERE task_id = ?",
+            [(when_iso, task_id) for task_id in task_ids],
+        )
+        conn.commit()
+    finally:
+        if own_conn:
+            conn.close()
 
 
-def get_tasks_for_weekly_report(week_start_iso):
+def get_tasks_for_weekly_report(window_start_iso):
     """Every task relevant to this week's report: still-open tasks (regardless of when
-    created) plus tasks completed since week_start_iso."""
+    created) plus tasks completed since window_start_iso.
+
+    completed_at and window_start_iso are both Eastern-Time ISO strings, compared as
+    plain strings. That is only correct while the two share a UTC offset, which holds at
+    the boundary: the window starts on a Friday evening, and DST only ever switches
+    early on a Sunday."""
     conn = get_conn()
     rows = conn.execute(
         "SELECT * FROM tasks WHERE status = 'open' "
         "OR (status = 'done' AND completed_at >= ?) "
         "ORDER BY assignee_id, due_date ASC",
-        (week_start_iso,),
+        (window_start_iso,),
     ).fetchall()
     conn.close()
     return rows
@@ -521,6 +771,18 @@ def get_tasks_for_weekly_report(week_start_iso):
 # validate_edit_fields/apply_edit functions the typed command uses, so there is exactly one
 # rulebook for what's valid. Requires "Interactivity & Shortcuts" to be turned on for the app
 # at api.slack.com/apps (no Request URL needed under Socket Mode) — no new OAuth scopes.
+
+# /edit field name -> the edit modal's input block_id, so a validate_edit_fields() error
+# can be shown inline under the right field. Slack rejects an `errors` response naming a
+# block_id the view doesn't have, so these must match build_edit_modal() exactly — note
+# remind_from's block is `remind_block`, not `remind_from_block`.
+EDIT_FIELD_BLOCKS = {
+    "description": "description_block",
+    "due": "due_block",
+    "priority": "priority_block",
+    "remind_from": "remind_block",
+}
+
 
 def build_addtask_modal(private_metadata):
     return {
@@ -636,7 +898,7 @@ def build_edit_modal(task, private_metadata):
 # slash commands ---------------------------------------------------------------------------
 
 @app.command("/addtask")
-def handle_task(ack, respond, command, client):
+def handle_addtask(ack, respond, command, client):
     ack()
     text = command.get("text", "")
 
@@ -670,17 +932,11 @@ def handle_task(ack, respond, command, client):
     if mention_match.group("user_id"):
         assignee_id = mention_match.group("user_id")
     else:
-        username = mention_match.group("username")
-        assignee_id = resolve_username(username)
+        assignee_id = resolve_username_or_reply(mention_match.group("username"), respond)
         if assignee_id is None:
-            respond(
-                f"Couldn't find a Slack member matching `@{username}`. "
-                "Double check the spelling, or try selecting them from the "
-                "mention dropdown again."
-            )
             return
 
-    description = rest_match.group("description").strip()
+    description = normalize_description(rest_match.group("description")).strip()
     due_date = rest_match.group("due_date")
 
     try:
@@ -712,7 +968,7 @@ def handle_task(ack, respond, command, client):
         else ""
     )
     respond(
-        f'Task #{task_id} created for <@{assignee_id}>: "{description}" — '
+        f'Task #{task_id} created for <@{assignee_id}>: "{format_description(description)}" — '
         f"due {due_date} (ET), priority {priority}{reminder_note}"
     )
 
@@ -731,7 +987,7 @@ def handle_register(ack, respond, command):
         )
         return
 
-    identifier = match.group("identifier").strip()
+    identifier = unwrap_mailto(match.group("identifier").strip())
     channel_name = match.group("channel_name").strip().lower()
 
     if not CHANNEL_NAME_RE.match(channel_name):
@@ -754,14 +1010,8 @@ def handle_register(ack, respond, command):
     if person_match.group("user_id"):
         assignee_id = person_match.group("user_id")
     elif person_match.group("username"):
-        username = person_match.group("username")
-        assignee_id = resolve_username(username)
+        assignee_id = resolve_username_or_reply(person_match.group("username"), respond)
         if assignee_id is None:
-            respond(
-                f"Couldn't find a Slack member matching `@{username}`. "
-                "Double check the spelling, or try selecting them from the "
-                "mention dropdown again."
-            )
             return
     else:
         email = person_match.group("email")
@@ -802,9 +1052,10 @@ def handle_register(ack, respond, command):
 
     channel_id = create_resp["channel"]["id"]
 
-    # invite assignee, the admin running the command, and both team leaders (deduped)
-    invite_ids = {assignee_id, created_by, OWNER_ID, *TEAM_LEADER_IDS}
-    invite_ids = list(invite_ids)
+    # invite assignee, the admin running the command, the owner and the team leaders
+    # (deduped). An unset OWNER_ID is "" — drop it, or it's sent to Slack and then always
+    # reported as "Not added: <@>".
+    invite_ids = sorted({assignee_id, created_by, OWNER_ID, *TEAM_LEADER_IDS} - {""})
 
     try:
         app.client.conversations_invite(channel=channel_id, users=invite_ids, force=True)
@@ -821,24 +1072,54 @@ def handle_register(ack, respond, command):
     # couldn't add (wrong workspace, restricted account, etc.) — check who's
     # actually in the channel rather than trusting the invite call didn't raise.
     missing_note = ""
+    actual_members = None
     try:
         members_resp = app.client.conversations_members(channel=channel_id)
         actual_members = set(members_resp.get("members", []))
-        missing = set(invite_ids) - actual_members
+        missing = sorted(set(invite_ids) - actual_members)
         if missing:
             missing_mentions = ", ".join(f"<@{m}>" for m in missing)
             missing_note = f"\n⚠️ Not added (check they're in this workspace): {missing_mentions}"
     except Exception:
         logger.exception("Failed to verify channel membership for %s", channel_id)
 
-    add_registration(assignee_id, channel_id, channel_name, email, created_by)
+    try:
+        add_registration(assignee_id, channel_id, channel_name, email, created_by)
+    except sqlite3.IntegrityError:
+        # Lost a race: another /register for the same person committed between our
+        # "already registered?" check and now, so this run's channel is an orphan.
+        # Don't archive it automatically (destructive) — say what happened instead.
+        logger.warning(
+            "Duplicate registration for %s; channel %s (%s) left unlinked",
+            assignee_id, channel_id, channel_name,
+        )
+        existing = get_registration_by_assignee(assignee_id)
+        existing_note = f" to <#{existing['channel_id']}>" if existing is not None else ""
+        respond(
+            f"<@{assignee_id}> was registered{existing_note} by another `/register` at the "
+            f"same moment, so the channel this one just created, <#{channel_id}> "
+            f"(`{channel_name}`), isn't linked to anyone. Archive it by hand. To reuse its "
+            f"name later, run `/freechannel {channel_name}` after archiving."
+        )
+        return
+
+    # List who actually ended up in the channel (minus TaskBot itself), not who we
+    # meant to invite — the membership check may just have found some weren't added.
+    welcome_members = invite_ids
+    if actual_members is not None:
+        try:
+            bot_user_id = get_bot_user_id()
+        except Exception:
+            logger.exception("auth.test failed; the welcome message may list TaskBot")
+            bot_user_id = None
+        welcome_members = sorted(actual_members - {bot_user_id})
 
     try:
         app.client.chat_postMessage(
             channel=channel_id,
             text=(
                 f"This channel is set up for <@{assignee_id}>'s task reminders. "
-                "Members: " + ", ".join(f"<@{uid}>" for uid in invite_ids)
+                "Members: " + ", ".join(f"<@{uid}>" for uid in welcome_members)
             ),
         )
     except Exception:
@@ -850,7 +1131,7 @@ def handle_register(ack, respond, command):
 @app.command("/unregister")
 def handle_unregister(ack, respond, command):
     ack()
-    text = command.get("text", "").strip()
+    text = unwrap_mailto(command.get("text", "").strip())
 
     if not text:
         respond("Usage: `/unregister @person` or `/unregister email@company.com`")
@@ -863,14 +1144,8 @@ def handle_unregister(ack, respond, command):
         if mention_match.group("user_id"):
             assignee_id = mention_match.group("user_id")
         else:
-            username = mention_match.group("username")
-            assignee_id = resolve_username(username)
+            assignee_id = resolve_username_or_reply(mention_match.group("username"), respond)
             if assignee_id is None:
-                respond(
-                    f"Couldn't find a Slack member matching `@{username}`. "
-                    "Double check the spelling, or try selecting them from the "
-                    "mention dropdown again."
-                )
                 return
     elif EMAIL_RE.match(text):
         try:
@@ -916,13 +1191,18 @@ def handle_unregister(ack, respond, command):
     # name_taken. Rename it out of the way first so the original name is immediately
     # available again.
     archived_name = f"{channel_name}-archived-{int(now_est().timestamp())}"[:80]
+    rename_note = ""
     try:
         app.client.conversations_rename(channel=channel_id, name=archived_name)
     except SlackApiError as e:
-        error_code = e.response.get("error") if e.response else str(e)
         logger.exception("conversations_rename failed for channel %s", channel_id)
         # Not fatal — proceed to archive anyway. The name just won't be freed up
-        # until this is renamed manually.
+        # until this is renamed, so say so rather than leaving a later /register
+        # to fail with name_taken.
+        rename_note = (
+            f" Couldn't rename it out of the way (`{slack_error_code(e)}`), so the name "
+            f"`{channel_name}` is still taken — run `/freechannel {channel_name}` to free it."
+        )
 
     archive_status = "archived"
     try:
@@ -940,7 +1220,8 @@ def handle_unregister(ack, respond, command):
     delete_registration(assignee_id)
 
     respond(
-        f"Unregistered <@{assignee_id}>. Channel `{channel_name}` (<#{channel_id}>): {archive_status}. "
+        f"Unregistered <@{assignee_id}>. Channel `{channel_name}` (<#{channel_id}>): {archive_status}."
+        f"{rename_note} "
         "Their registration mapping has been removed either way — any of their open tasks "
         "will now be skipped by reminders/reports until they're registered again."
     )
@@ -953,8 +1234,8 @@ def handle_freechannel(ack, respond, command):
 
     if not name:
         respond(
-            "Usage: `/freechannel channel-name` — finds a channel by exact name "
-            "(active or archived) that TaskBot belongs to, and renames it out of "
+            "Usage: `/freechannel channel-name` — finds a private channel by exact name "
+            "(active or archived) that TaskBot itself created, and renames it out of "
             "the way so you can `/register` under that name again. Use this for "
             "orphaned channels that are no longer in the registrations table "
             "(e.g. after a rename/archive failed, or before the auto-rename fix "
@@ -966,12 +1247,19 @@ def handle_freechannel(ack, respond, command):
         respond(f"`{name}` isn't a valid channel name to search for.")
         return
 
+    # Only private channels TaskBot itself created are candidates: /register has only
+    # ever created private channels (conversations.create is_private=True), and the
+    # creator check stops this command from renaming some unrelated channel the bot
+    # merely happens to be a member of. users.conversations lists just the bot's own
+    # channels (archived included), instead of paging through every channel in the
+    # workspace the way conversations.list does.
     channel = None
     cursor = None
     try:
+        bot_user_id = get_bot_user_id()
         while True:
-            list_resp = app.client.conversations_list(
-                types="private_channel,public_channel",
+            list_resp = app.client.users_conversations(
+                types="private_channel",
                 exclude_archived=False,
                 limit=200,
                 cursor=cursor,
@@ -987,7 +1275,7 @@ def handle_freechannel(ack, respond, command):
                 break
     except SlackApiError as e:
         error_code = e.response.get("error") if e.response else str(e)
-        logger.exception("conversations_list failed while searching for %s", name)
+        logger.exception("users_conversations failed while searching for %s", name)
         respond(
             f"Slack API error searching for `{name}`: `{error_code}`. "
             "This command needs `channels:read` and `groups:read` bot scopes — "
@@ -997,8 +1285,16 @@ def handle_freechannel(ack, respond, command):
 
     if channel is None:
         respond(
-            f"Couldn't find a channel named `{name}` that TaskBot is a member of "
+            f"Couldn't find a private channel named `{name}` that TaskBot is a member of "
             "(checked both active and archived channels)."
+        )
+        return
+
+    if channel.get("creator") != bot_user_id:
+        respond(
+            f"<#{channel['id']}> (`{name}`) wasn't created by TaskBot, so `/freechannel` "
+            "won't rename it. A workspace admin can rename it by hand if that's really "
+            "what you want."
         )
         return
 
@@ -1039,6 +1335,30 @@ def handle_freechannel(ack, respond, command):
     )
 
 
+def notify_user(client, channel_id, user_id, text):
+    """Tell one user something privately, best-effort: an ephemeral message in
+    `channel_id` when there is one, else (or if that fails) a DM from the bot.
+
+    A modal submission has no response_url, so its confirmation goes back as an
+    ephemeral into the channel the slash command was typed in — which fails
+    (channel_not_found / not_in_channel) when that's a DM or a channel the bot isn't in.
+    Without the DM fallback the user never learns their task was created, and may
+    create it again."""
+    if channel_id:
+        try:
+            client.chat_postEphemeral(channel=channel_id, user=user_id, text=text)
+            return
+        except Exception:
+            logger.warning(
+                "Ephemeral to %s in %s failed; falling back to a DM", user_id, channel_id,
+                exc_info=True,
+            )
+    try:
+        client.chat_postMessage(channel=user_id, text=text)
+    except Exception:
+        logger.exception("Failed to DM %s", user_id)
+
+
 def notify_done(client, task, actor_id):
     """DM the assignee and creator that a task was marked done, skipping whichever of
     them triggered the action themselves. Shared by /done and the reminder message's
@@ -1049,7 +1369,7 @@ def notify_done(client, task, actor_id):
         try:
             client.chat_postMessage(
                 channel=user_id,
-                text=f'Task #{task["task_id"]} ("{task["description"]}") was marked done.',
+                text=f'Task #{task["task_id"]} ("{format_description(task["description"])}") was marked done.',
             )
         except Exception:
             logger.exception("Failed to DM %s about task #%s", user_id, task["task_id"])
@@ -1058,26 +1378,25 @@ def notify_done(client, task, actor_id):
 @app.command("/done")
 def handle_done(ack, respond, command, client):
     ack()
-    text = command.get("text", "").strip()
-
-    if not text.isdigit():
+    task_id = parse_task_id(command.get("text", ""))
+    if task_id is None:
         respond("Usage: `/done <task_id>`")
         return
 
-    task_id = int(text)
     task = get_task(task_id)
 
     if task is None:
         respond(f"No task #{task_id} found.")
         return
 
-    if task["status"] == "done":
+    # mark_done()'s `AND status = 'open'` is the atomic guard: the check above only gives
+    # the friendlier message, and two concurrent /done calls can both pass it. Whoever
+    # loses the UPDATE must not confirm or notify a second time.
+    if task["status"] == "done" or not mark_done(task_id):
         respond(f"Task #{task_id} is already marked done.")
         return
 
-    mark_done(task_id)
-
-    respond(f'Task #{task_id} ("{task["description"]}") marked done.')
+    respond(f'Task #{task_id} ("{format_description(task["description"])}") marked done.')
     notify_done(client, task, command["user_id"])
 
 
@@ -1090,11 +1409,11 @@ def handle_edit(ack, respond, command, client):
     if task_id is None:
         # A bare task id with no field:value pairs (e.g. "/edit 42") opens a form
         # pre-filled with that task instead of erroring.
-        stripped = text.strip()
-        if stripped.isdigit():
-            task = get_task(int(stripped))
+        bare_task_id = parse_task_id(text)
+        if bare_task_id is not None:
+            task = get_task(bare_task_id)
             if task is None:
-                respond(f"No task #{int(stripped)} found.")
+                respond(f"No task #{bare_task_id} found.")
                 return
             client.views_open(
                 trigger_id=command["trigger_id"],
@@ -1130,9 +1449,7 @@ def handle_edit(ack, respond, command, client):
         return
 
     lines = [f"Task #{task_id} updated:"]
-    for field, old, new in changes:
-        cadence_note = " (reminder cadence reset)" if field == "priority" else ""
-        lines.append(f"• {field}: {old if old is not None else '(none)'} -> {new}{cadence_note}")
+    lines.extend(format_change(field, old, new) for field, old, new in changes)
 
     respond("\n".join(lines))
 
@@ -1141,7 +1458,9 @@ def handle_edit(ack, respond, command, client):
 def handle_addtask_submission(ack, body, view, client):
     values = view["state"]["values"]
     assignee_id = values["assignee_block"]["assignee_select"]["selected_user"]
-    description = (values["description_block"]["description_input"]["value"] or "").strip()
+    description = normalize_description(
+        values["description_block"]["description_input"]["value"] or ""
+    ).strip()
     due_date = values["due_block"]["due_input"]["selected_date"]
     priority_option = values["priority_block"]["priority_select"]["selected_option"]
     priority = priority_option["value"] if priority_option else DEFAULT_PRIORITY
@@ -1171,17 +1490,12 @@ def handle_addtask_submission(ack, body, view, client):
 
     reminder_note = f" — reminders start {remind_from} (ET)" if remind_from else ""
     text = (
-        f'Task #{task_id} created for <@{assignee_id}>: "{description}" — '
+        f'Task #{task_id} created for <@{assignee_id}>: "{format_description(description)}" — '
         f"due {due_date} (ET), priority {priority}{reminder_note}"
     )
 
     metadata = json.loads(view.get("private_metadata") or "{}")
-    channel_id = metadata.get("channel_id")
-    if channel_id:
-        try:
-            client.chat_postEphemeral(channel=channel_id, user=created_by, text=text)
-        except Exception:
-            logger.exception("Failed to post addtask-modal confirmation to channel %s", channel_id)
+    notify_user(client, metadata.get("channel_id"), created_by, text)
 
 
 @app.view("edit_task_modal")
@@ -1196,13 +1510,7 @@ def handle_edit_submission(ack, body, view, client):
         # Task vanished (deleted/completed elsewhere) between modal-open and submit —
         # nothing sane to apply.
         ack()
-        if channel_id:
-            try:
-                client.chat_postEphemeral(
-                    channel=channel_id, user=editor_id, text=f"No task #{task_id} found — it may have changed."
-                )
-            except Exception:
-                logger.exception("Failed to post edit-modal not-found notice to channel %s", channel_id)
+        notify_user(client, channel_id, editor_id, f"No task #{task_id} found — it may have changed.")
         return
 
     values = view["state"]["values"]
@@ -1226,28 +1534,20 @@ def handle_edit_submission(ack, body, view, client):
 
     validated, error_field, error_message = validate_edit_fields(task, raw_fields)
     if error_message:
-        block_id = f"{error_field}_block" if error_field in EDIT_FIELD_COLUMNS else "due_block"
-        ack(response_action="errors", errors={block_id: error_message})
+        ack(response_action="errors", errors={EDIT_FIELD_BLOCKS[error_field]: error_message})
         return
 
     ack()
     changes = apply_edit(task_id, task, validated)
 
-    if not channel_id:
-        return
     if not changes:
         text = f"No changes — task #{task_id} already matched what you specified."
     else:
         lines = [f"Task #{task_id} updated:"]
-        for field, old, new in changes:
-            cadence_note = " (reminder cadence reset)" if field == "priority" else ""
-            lines.append(f"• {field}: {old if old is not None else '(none)'} -> {new}{cadence_note}")
+        lines.extend(format_change(field, old, new) for field, old, new in changes)
         text = "\n".join(lines)
 
-    try:
-        client.chat_postEphemeral(channel=channel_id, user=editor_id, text=text)
-    except Exception:
-        logger.exception("Failed to post edit-modal confirmation to channel %s", channel_id)
+    notify_user(client, channel_id, editor_id, text)
 
 
 @app.action("mark_done_btn")
@@ -1260,14 +1560,15 @@ def handle_mark_done_action(ack, body, client):
 
     task = get_task(task_id)
     if task is None:
-        client.chat_postEphemeral(channel=channel_id, user=actor_id, text=f"No task #{task_id} found.")
+        notify_user(client, channel_id, actor_id, f"No task #{task_id} found.")
         return
 
-    if task["status"] == "done":
-        client.chat_postEphemeral(channel=channel_id, user=actor_id, text=f"Task #{task_id} is already marked done.")
+    # A double-tap (common on mobile) runs this handler twice concurrently; both calls
+    # can pass the status check, but only one wins mark_done()'s atomic UPDATE. The loser
+    # stops here instead of sending a second round of "marked done" DMs.
+    if task["status"] == "done" or not mark_done(task_id):
+        notify_user(client, channel_id, actor_id, f"Task #{task_id} is already marked done.")
         return
-
-    mark_done(task_id)
 
     # Replace the reminder message in place with a static, button-free confirmation so
     # the action can't be repeated and finished tasks don't leave live buttons behind.
@@ -1281,7 +1582,7 @@ def handle_mark_done_action(ack, body, client):
                 "text": {
                     "type": "mrkdwn",
                     "text": f'✅ [{effective_priority(task, now_est().date())}] #{task_id} '
-                            f'{task["description"]} — marked done by <@{actor_id}>',
+                            f'{format_description(task["description"])} — marked done by <@{actor_id}>',
                 },
             }],
         )
@@ -1300,13 +1601,60 @@ def handle_edit_action(ack, body, client):
 
     task = get_task(task_id)
     if task is None:
-        client.chat_postEphemeral(channel=channel_id, user=actor_id, text=f"No task #{task_id} found.")
+        notify_user(client, channel_id, actor_id, f"No task #{task_id} found.")
         return
 
     client.views_open(
         trigger_id=body["trigger_id"],
         view=build_edit_modal(task, json.dumps({"task_id": task_id, "channel_id": channel_id})),
     )
+
+# unhandled listener errors ----------------------------------------------------------------
+#
+# Every handler acks first, so an exception after that (a Slack API error from views_open,
+# users.list, chat_postEphemeral, a DB error, ...) used to end the request with no reply
+# at all — the user just saw nothing happen. Bolt routes any exception a listener raises
+# to this one global handler, which logs it and tells the user something went wrong.
+
+def slack_error_code(error):
+    """The Slack error code of a SlackApiError ('ratelimited', 'channel_not_found', ...),
+    or the exception's class name for anything else."""
+    if isinstance(error, SlackApiError) and error.response is not None:
+        return error.response.get("error") or "slack_api_error"
+    return type(error).__name__
+
+
+@app.error
+def handle_listener_error(error, body, respond, client):
+    body = body or {}
+    logger.error(
+        "Unhandled error in %s handler (%s)",
+        body.get("command") or body.get("type") or "unknown",
+        slack_error_code(error),
+        exc_info=error,
+    )
+    text = (
+        f"Sorry — something went wrong handling that (`{slack_error_code(error)}`). "
+        "It has been logged. Try again, and tell an admin if it keeps happening."
+    )
+    try:
+        if body.get("command") and respond is not None:
+            # slash command: respond() goes through its response_url and works in any
+            # channel, the bot's or not
+            respond(text)
+            return
+        user_id = (body.get("user") or {}).get("id") or body.get("user_id")
+        if not user_id:
+            return
+        channel_id = (body.get("channel") or {}).get("id")
+        if channel_id is None and body.get("view"):
+            try:
+                channel_id = json.loads(body["view"].get("private_metadata") or "{}").get("channel_id")
+            except (ValueError, AttributeError):
+                channel_id = None
+        notify_user(client, channel_id, user_id, text)
+    except Exception:
+        logger.exception("Failed to tell the user about an unhandled error")
 
 # hourly reminders ---------------------------------------------------------------------------
 
@@ -1325,7 +1673,7 @@ def build_task_block(assignee_id, task, today_date):
             "text": (
                 f"<@{assignee_id}>\n"
                 f'• [{eff_priority}] #{task["task_id"]} '
-                f'{task["description"]} — due {task["due_date"]}'
+                f'{format_description(task["description"])} — due {task["due_date"]}'
             ),
         },
     }
@@ -1357,6 +1705,34 @@ def build_task_block(assignee_id, task, today_date):
     return [section, actions], summary
 
 
+def is_due_for_reminder(task, now):
+    """Whether an open task should be reminded on this run. Raises on a malformed row;
+    the caller skips that task rather than failing the run."""
+    # tasks scheduled for a future date (remind_from) stay silent until then —
+    # e.g. a task due in two weeks that shouldn't nag hourly starting today.
+    remind_from = task["remind_from"]
+    if remind_from:
+        remind_from_date = datetime.strptime(remind_from, "%Y-%m-%d").date()
+        if remind_from_date > now.date():
+            return False
+
+    eff_priority = effective_priority(task, now.date())
+    interval_hours = REMINDER_INTERVAL_HOURS.get(eff_priority, 1)
+
+    last_reminded_at = task["last_reminded_at"]
+    if last_reminded_at:
+        last_dt = datetime.fromisoformat(last_reminded_at)
+        if last_dt.tzinfo is None:
+            # every timestamp this file writes is offset-aware Eastern Time; a naive
+            # one can only be legacy/hand-written, so read it as Eastern too rather
+            # than crash on aware-minus-naive.
+            last_dt = last_dt.replace(tzinfo=EST_TZ)
+        if (now - last_dt) < (timedelta(hours=interval_hours) - REMINDER_JITTER_BUFFER):
+            return False  # not due again yet — this priority's interval hasn't elapsed
+
+    return True
+
+
 def send_hourly_reminders():
     now = now_est()
 
@@ -1372,24 +1748,19 @@ def send_hourly_reminders():
 
     due_tasks = []
     for t in tasks:
-        # tasks scheduled for a future date (remind_from) stay silent until then —
-        # e.g. a task due in two weeks that shouldn't nag hourly starting today.
-        remind_from = t["remind_from"]
-        if remind_from:
-            remind_from_date = datetime.strptime(remind_from, "%Y-%m-%d").date()
-            if remind_from_date > now.date():
-                continue
-
-        eff_priority = effective_priority(t, now.date())
-        interval_hours = REMINDER_INTERVAL_HOURS.get(eff_priority, 1)
-
-        last_reminded_at = t["last_reminded_at"]
-        if last_reminded_at:
-            last_dt = datetime.fromisoformat(last_reminded_at)
-            if (now - last_dt) < (timedelta(hours=interval_hours) - REMINDER_JITTER_BUFFER):
-                continue  # not due again yet — this priority's interval hasn't elapsed
-
-        due_tasks.append(t)
+        # One malformed row (a legacy 'YYYY-MM-DD HH:MM' due_date, a hand-edited value)
+        # must only cost that one task its reminder — not abort the whole run, which
+        # would silently stop reminders for everyone, every hour.
+        try:
+            if is_due_for_reminder(t, now):
+                due_tasks.append(t)
+        except Exception:
+            logger.exception(
+                "Skipping task #%s in reminders: unreadable row (due_date=%r, "
+                "remind_from=%r, priority=%r, last_reminded_at=%r)",
+                t["task_id"], t["due_date"], t["remind_from"], t["priority"],
+                t["last_reminded_at"],
+            )
 
     if not due_tasks:
         logger.info("No tasks due for a reminder this hour.")
@@ -1402,54 +1773,61 @@ def send_hourly_reminders():
     posted, unregistered, failed = 0, [], []
     channels_posted_to = set()
 
-    for assignee_id, assignee_tasks in grouped.items():
-        registration = get_registration_by_assignee(assignee_id)
-        if registration is None:
-            unregistered.append(assignee_id)
-            continue
-
-        channel_id = registration["channel_id"]
-
-        tasks_sorted = sorted(
-            assignee_tasks,
-            key=lambda t: (
-                PRIORITY_RANK[effective_priority(t, now.date())],
-                t["due_date"],
-            ),
-        )
-
-        # One message per task, so each reminder gets its own notification preview
-        # and can be acted on individually.
-        for index, task in enumerate(tasks_sorted):
-            blocks, summary = build_task_block(assignee_id, task, now.date())
-
-            try:
-                app.client.chat_postMessage(
-                    channel=channel_id,
-                    text=summary,
-                    blocks=blocks,
-                )
-            except Exception:
-                logger.exception(
-                    "Failed to post reminder for task #%s to channel %s for assignee %s",
-                    task["task_id"],
-                    channel_id,
-                    assignee_id,
-                )
-                failed.append((task["task_id"], assignee_id))
+    # One registrations query and one DB connection for the whole run, instead of a
+    # query per assignee and a connection per stamped task. Each stamp still commits
+    # immediately after its own post (see below).
+    registrations = {reg["assignee_id"]: reg for reg in get_all_registrations()}
+    conn = get_conn()
+    try:
+        for assignee_id, assignee_tasks in grouped.items():
+            registration = registrations.get(assignee_id)
+            if registration is None:
+                unregistered.append(assignee_id)
                 continue
 
-            # Stamp this task immediately rather than batching the whole person's
-            # list at the end: if a later post fails or the process dies mid-loop,
-            # the tasks that did go out stay marked and don't get double-reminded.
-            posted += 1
-            channels_posted_to.add(channel_id)
-            mark_reminded([task["task_id"]], now.isoformat())
+            channel_id = registration["channel_id"]
 
-            # Slack rate-limits per channel, so pace consecutive posts to the same
-            # channel — but don't stall before moving on to a different channel.
-            if index < len(tasks_sorted) - 1:
-                time.sleep(REMINDER_POST_DELAY_SECONDS)
+            tasks_sorted = sorted(
+                assignee_tasks,
+                key=lambda t: (
+                    PRIORITY_RANK.get(effective_priority(t, now.date()), UNKNOWN_PRIORITY_RANK),
+                    t["due_date"],
+                ),
+            )
+
+            # One message per task, so each reminder gets its own notification preview
+            # and can be acted on individually.
+            for index, task in enumerate(tasks_sorted):
+                try:
+                    blocks, summary = build_task_block(assignee_id, task, now.date())
+                    app.client.chat_postMessage(
+                        channel=channel_id,
+                        text=summary,
+                        blocks=blocks,
+                    )
+                except Exception:
+                    logger.exception(
+                        "Failed to post reminder for task #%s to channel %s for assignee %s",
+                        task["task_id"],
+                        channel_id,
+                        assignee_id,
+                    )
+                    failed.append((task["task_id"], assignee_id))
+                    continue
+
+                # Stamp this task immediately rather than batching the whole person's
+                # list at the end: if a later post fails or the process dies mid-loop,
+                # the tasks that did go out stay marked and don't get double-reminded.
+                posted += 1
+                channels_posted_to.add(channel_id)
+                mark_reminded([task["task_id"]], now.isoformat(), conn=conn)
+
+                # Slack rate-limits per channel, so pace consecutive posts to the same
+                # channel — but don't stall before moving on to a different channel.
+                if index < len(tasks_sorted) - 1:
+                    time.sleep(REMINDER_POST_DELAY_SECONDS)
+    finally:
+        conn.close()
 
     if unregistered:
         logger.warning(
@@ -1471,51 +1849,131 @@ def send_hourly_reminders():
 
 # weekly report ---------------------------------------------------------------------------
 
-def build_weekly_report_text(assignee_tasks, week_start_date, today_date):
-    """Plain-text report body. Deliberately no <@user> mentions — this posts into
-    the person's own private channel, so there's nothing to tag."""
-    done = [t for t in assignee_tasks if t["status"] == "done"]
-    open_tasks = [t for t in assignee_tasks if t["status"] == "open"]
-    backlog = [t for t in open_tasks if effective_priority(t, today_date) == "BACKLOG"]
-    todo = [t for t in open_tasks if effective_priority(t, today_date) != "BACKLOG"]
+def format_report_time(dt):
+    """'Aug 07, 6pm' (or 'Aug 07, 6:30pm' off the hour) — no zero-padded hour, and no
+    platform-specific strftime flags like %-I."""
+    hour = dt.strftime("%I").lstrip("0")
+    minutes = f":{dt.minute:02d}" if dt.minute else ""
+    return f"{dt.strftime('%b %d')}, {hour}{minutes}{dt.strftime('%p').lower()}"
 
-    lines = [
-        f"*Weekly Report — {week_start_date.strftime('%b %d')} to {today_date.strftime('%b %d')}*"
+
+def build_weekly_report_sections(assignee_tasks, window_start, today_date):
+    """The report as a list of sections, each a list of mrkdwn lines: the title, then
+    completed / backlog / to-do, each led by its heading. Deliberately no <@user>
+    mentions — this posts into the person's own private channel, so there's nothing to
+    tag."""
+    done, backlog, todo = [], [], []
+    for t in assignee_tasks:
+        if t["status"] == "done":
+            done.append(t)
+            continue
+        if t["status"] != "open":
+            continue
+        try:
+            is_backlog = effective_priority(t, today_date) == "BACKLOG"
+        except Exception:
+            # same reasoning as the hourly job: one unreadable row only costs that
+            # task its line in the report, not the whole report.
+            logger.exception(
+                "Leaving task #%s out of the weekly report: unreadable due_date %r",
+                t["task_id"], t["due_date"],
+            )
+            continue
+        (backlog if is_backlog else todo).append(t)
+
+    title = [
+        f"*Weekly Report — {format_report_time(window_start)} to {today_date.strftime('%b %d')}*"
     ]
 
-    lines.append(f"\n✅ *Completed this week ({len(done)})*")
-    if done:
-        for t in sorted(done, key=lambda t: t["completed_at"] or ""):
-            done_date = t["completed_at"][:10] if t["completed_at"] else "unknown date"
-            lines.append(f'• #{t["task_id"]} {t["description"]} (done {done_date})')
-    else:
-        lines.append("_none_")
+    completed = [f"✅ *Completed this week ({len(done)})*"]
+    for t in sorted(done, key=lambda t: t["completed_at"] or ""):
+        done_date = t["completed_at"][:10] if t["completed_at"] else "unknown date"
+        completed.append(
+            f'• #{t["task_id"]} {format_description(t["description"])} (done {done_date})'
+        )
 
-    lines.append(f"\n⏳ *Backlog / overdue ({len(backlog)})*")
-    if backlog:
-        for t in sorted(backlog, key=lambda t: t["due_date"]):
-            lines.append(f'• #{t["task_id"]} {t["description"]} — was due {t["due_date"]}')
-    else:
-        lines.append("_none_")
+    overdue = [f"⏳ *Backlog / overdue ({len(backlog)})*"]
+    for t in sorted(backlog, key=lambda t: t["due_date"]):
+        overdue.append(
+            f'• #{t["task_id"]} {format_description(t["description"])} — was due {t["due_date"]}'
+        )
 
-    lines.append(f"\n📌 *To do ({len(todo)})*")
-    if todo:
-        for t in sorted(todo, key=lambda t: (PRIORITY_RANK[t["priority"]], t["due_date"])):
-            lines.append(
-                f'• [{t["priority"]}] #{t["task_id"]} {t["description"]} — due {t["due_date"]}'
-            )
-    else:
-        lines.append("_none_")
+    upcoming = [f"📌 *To do ({len(todo)})*"]
+    for t in sorted(
+        todo, key=lambda t: (PRIORITY_RANK.get(t["priority"], UNKNOWN_PRIORITY_RANK), t["due_date"])
+    ):
+        upcoming.append(
+            f'• [{t["priority"]}] #{t["task_id"]} {format_description(t["description"])} '
+            f'— due {t["due_date"]}'
+        )
 
-    return "\n".join(lines)
+    sections = [title, completed, overdue, upcoming]
+    for section in sections[1:]:
+        if len(section) == 1:
+            section.append("_none_")
+    return sections
+
+
+def sections_to_blocks(sections, budget=SECTION_TEXT_BUDGET):
+    """Pack mrkdwn lines into section blocks, each under Slack's 3000-char section
+    limit. Every section starts a new block; a section too long for one block is split
+    on line boundaries. Assumes no single line exceeds `budget` — callers guarantee that
+    by rendering descriptions through truncate_description()."""
+    blocks = []
+    for lines in sections:
+        current = []
+        for line in lines:
+            if current and len("\n".join(current + [line])) > budget:
+                blocks.append(current)
+                current = []
+            current.append(line)
+        if current:
+            blocks.append(current)
+    return [
+        {"type": "section", "text": {"type": "mrkdwn", "text": "\n".join(chunk)}}
+        for chunk in blocks
+    ]
+
+
+def build_weekly_report_messages(assignee_tasks, window_start, today_date):
+    """The report as a list of messages (each a list of blocks), split so no message
+    exceeds Slack's 50-block limit. Almost always exactly one message."""
+    blocks = sections_to_blocks(
+        build_weekly_report_sections(assignee_tasks, window_start, today_date)
+    )
+    return [
+        blocks[i:i + MAX_BLOCKS_PER_MESSAGE]
+        for i in range(0, len(blocks), MAX_BLOCKS_PER_MESSAGE)
+    ]
+
+
+# when the weekly report fires — build_scheduler() uses these too, so the report
+# window and the schedule can't drift apart.
+WEEKLY_REPORT_WEEKDAY = 4  # Friday (Monday == 0)
+WEEKLY_REPORT_HOUR = 18
+
+
+def latest_report_slot(now):
+    """The most recent scheduled weekly-report time at or before `now` (a Friday at
+    6pm ET). replace()/timedelta on a zoneinfo-aware datetime is wall-clock arithmetic,
+    so this stays 6pm across a DST switch."""
+    slot = now.replace(hour=WEEKLY_REPORT_HOUR, minute=0, second=0, microsecond=0)
+    slot -= timedelta(days=(now.weekday() - WEEKLY_REPORT_WEEKDAY) % 7)
+    if slot > now:
+        slot -= timedelta(days=7)
+    return slot
 
 
 def send_weekly_reports():
     now = now_est()
-    week_start = now.replace(hour=0, minute=0, second=0, microsecond=0) - timedelta(days=now.weekday())
-    week_start_iso = week_start.isoformat()
+    # The window is "since the previous report" — last Friday at 6pm — not "since
+    # Monday". A Monday start left anything completed between Friday 6pm and Sunday
+    # night out of every report. It's anchored to the scheduled slot rather than to
+    # `now`, so a run that starts late (misfire grace) doesn't shift the window and drop
+    # whatever was completed in the minutes after last week's slot.
+    window_start = latest_report_slot(now) - timedelta(days=7)
 
-    tasks = get_tasks_for_weekly_report(week_start_iso)
+    tasks = get_tasks_for_weekly_report(window_start.isoformat())
     grouped = defaultdict(list)
     for t in tasks:
         grouped[t["assignee_id"]].append(t)
@@ -1530,14 +1988,19 @@ def send_weekly_reports():
     for reg in registrations:
         assignee_id = reg["assignee_id"]
         assignee_tasks = grouped.get(assignee_id, [])
-        report_text = build_weekly_report_text(assignee_tasks, week_start.date(), now.date())
 
         try:
-            app.client.chat_postMessage(
-                channel=reg["channel_id"],
-                text=f"Weekly report — {now.strftime('%b %d')}",
-                blocks=[{"type": "section", "text": {"type": "mrkdwn", "text": report_text}}],
-            )
+            messages = build_weekly_report_messages(assignee_tasks, window_start, now.date())
+            for index, blocks in enumerate(messages):
+                if index > 0:
+                    # same per-channel pacing as the hourly reminders
+                    time.sleep(REMINDER_POST_DELAY_SECONDS)
+                part = f" ({index + 1}/{len(messages)})" if len(messages) > 1 else ""
+                app.client.chat_postMessage(
+                    channel=reg["channel_id"],
+                    text=f"Weekly report — {now.strftime('%b %d')}{part}",
+                    blocks=blocks,
+                )
             sent += 1
         except Exception:
             logger.exception("Failed to post weekly report to channel %s", reg["channel_id"])
@@ -1549,9 +2012,14 @@ def send_weekly_reports():
 
 # entry point ---------------------------------------------------------------------------
 
-def main():
-    init_db()
+# How late (in seconds) a job may still start after its scheduled time. APScheduler
+# 3.x defaults to 1 second, so a briefly busy thread pool, a VM pause or a clock
+# adjustment silently dropped the run — for the weekly report, a whole week's report.
+HOURLY_MISFIRE_GRACE_SECONDS = 5 * 60
+WEEKLY_MISFIRE_GRACE_SECONDS = 60 * 60
 
+
+def build_scheduler():
     scheduler = BackgroundScheduler(timezone=EST_TZ)
 
     # fires every hour on the hour in EST/EDT
@@ -1560,22 +2028,33 @@ def main():
         trigger="cron",
         minute=0,
         id="hourly_reminder",
+        misfire_grace_time=HOURLY_MISFIRE_GRACE_SECONDS,
+        coalesce=True,  # several missed runs collapse into one, never a burst
     )
 
     # fires Fridays at 6pm in EST/EDT
     scheduler.add_job(
         send_weekly_reports,
         trigger="cron",
-        day_of_week="fri",
-        hour=18,
+        day_of_week=WEEKLY_REPORT_WEEKDAY,  # APScheduler cron: 0 = Monday, like weekday()
+        hour=WEEKLY_REPORT_HOUR,
         minute=0,
         id="weekly_report",
+        misfire_grace_time=WEEKLY_MISFIRE_GRACE_SECONDS,
+        coalesce=True,
     )
 
+    return scheduler
+
+
+def main():
+    init_db()
+
+    scheduler = build_scheduler()
     scheduler.start()
 
     handler = SocketModeHandler(app, SLACK_APP_TOKEN)
-    logger.info("Bot starting (Socket Mode)...")
+    logger.info("TaskBot v%s starting (Socket Mode)...", __version__)
     handler.start()
 
 
