@@ -285,7 +285,9 @@ date, for example `[HIGH] #42 Call vendor about renewal — due 2026-08-20`. Tha
 can be marked done without hunting for it inside a longer list. When someone
 has several tasks due in the same hour, the posts to their channel are spaced
 out to stay under Slack's per-channel rate limit, so they arrive a second or
-so apart instead of all at once.
+so apart instead of all at once. Different people's channels are posted to at the same
+time (up to four at once), so one person with many reminders doesn't delay
+everyone else's.
 
 Because each task is posted on its own, one task failing to send (a transient
 Slack error, say) no longer holds up the rest of that person's reminders —

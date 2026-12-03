@@ -198,7 +198,10 @@ Done/Edit actions row, no bundling of an assignee's tasks into a single message;
 top-level `text`, the push preview, carries the first `NOTIFICATION_DESCRIPTION_CHARS` of the
 description), with
 `REMINDER_POST_DELAY_SECONDS` (~1.1s) slept between
-consecutive posts to the same channel to stay under Slack's ~1 msg/sec/channel limit — so
+consecutive posts to the same channel to stay under Slack's ~1 msg/sec/channel limit. Different
+channels are posted to in parallel (`_post_channel_reminders()` per channel, up to
+`REMINDER_POST_WORKERS` threads), each with its own DB connection because a sqlite3 connection
+can't cross threads; one channel's failure is logged and doesn't stop the others — so
 posting is deliberately not the place to add more per-task Slack API calls. `last_reminded_at`
 is stamped per task immediately after that task's own post succeeds, never batched for the
 whole assignee at the end; keep it that way, since a mid-loop failure would otherwise either

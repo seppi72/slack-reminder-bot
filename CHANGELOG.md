@@ -9,6 +9,22 @@ bot logs it at startup (`TaskBot vX.Y.Z starting`). Each version has a matching 
 Every version deploys the usual way (pull, then `pm2 restart slack-reminder-bot`) unless its entry says
 otherwise. Versions with extra deploy steps also have an entry in `HANDOFF.md`.
 
+## 1.15.2
+
+- **E4: reminders post to several channels at once.** The 1.1 s pacing sleep is per
+  channel, but channels were posted one after another, so a run took the sum of every
+  channel's posts. Each channel's posts now run in a worker thread
+  (`_post_channel_reminders()`, up to `REMINDER_POST_WORKERS` = 4 at once). A run now takes
+  about as long as its busiest channel.
+  - Within a channel nothing changes: posts stay in priority order, paced, and each task is
+    stamped right after its own post.
+  - Each worker has its own DB connection, because a sqlite3 connection can't be shared
+    across threads.
+  - If one channel's run fails outright, the error is logged and only that channel's tasks
+    count as failed.
+- Added `tests/test_parallel_posting.py`. The E1 connection-count test now allows one
+  connection per channel.
+
 ## 1.15.1
 
 - **Docs match production.** Docs only; no code changes.
