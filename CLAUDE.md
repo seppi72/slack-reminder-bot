@@ -166,7 +166,9 @@ sending runs are 09:00–20:00, so an interval only works as intended if it fits
 MEDIUM's 6 hours means 9am and 3pm. A task with a future `remind_from`
 (`remind:` flag on `/addtask`) stays silent until that date regardless of priority. Each due
 task gets its own `chat_postMessage` (one per-task block builder returning a section + a
-Done/Edit actions row, no bundling of an assignee's tasks into a single message), with
+Done/Edit actions row, no bundling of an assignee's tasks into a single message; its
+top-level `text`, the push preview, carries the first `NOTIFICATION_DESCRIPTION_CHARS` of the
+description), with
 `REMINDER_POST_DELAY_SECONDS` (~1.1s) slept between
 consecutive posts to the same channel to stay under Slack's ~1 msg/sec/channel limit — so
 posting is deliberately not the place to add more per-task Slack API calls. `last_reminded_at`

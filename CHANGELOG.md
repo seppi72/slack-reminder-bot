@@ -9,6 +9,16 @@ bot logs it at startup (`TaskBot vX.Y.Z starting`). Each version has a matching 
 Every version deploys the usual way (pull, then `pm2 restart taskbot`) unless its entry says
 otherwise. Versions with extra deploy steps also have an entry in `HANDOFF.md`.
 
+## 1.4.0
+
+- **M9: reminder notifications say what the task is.** A reminder's top-level `text`,
+  which Slack shows in phone pushes and desktop banners, used to be just
+  `[HIGH] Task #12 due 2026-08-20`. It is now
+  `[HIGH] #12 Call vendor about renewal — due 2026-08-20`, with the description cut to 80
+  characters (`NOTIFICATION_DESCRIPTION_CHARS`) and escaped like every other render, so it
+  can't ping `@channel`.
+- Added `tests/test_notifications.py`.
+
 ## 1.3.0
 
 - **M7: `/edit` accepts `remind:`.** `/addtask` calls the deferred-reminder date `remind:`,

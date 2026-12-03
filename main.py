@@ -16,7 +16,7 @@ from slack_sdk.http_retry.builtin_handlers import RateLimitErrorRetryHandler
 from apscheduler.schedulers.background import BackgroundScheduler
 
 # Bumped once per release; see CHANGELOG.md for what each version changed.
-__version__ = "1.3.0"
+__version__ = "1.4.0"
 
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger("task-bot")
@@ -163,6 +163,9 @@ MAX_BLOCKS_PER_MESSAGE = 50
 # A task description is rendered at most this long inside a block (the full text stays
 # in the DB), so a single task line can never blow a section's limit on its own.
 MAX_RENDERED_DESCRIPTION_CHARS = 500
+# How much of the description a reminder's notification preview (its top-level `text`)
+# shows. Phone banners cut off long text anyway.
+NOTIFICATION_DESCRIPTION_CHARS = 80
 
 
 def truncate_description(description, limit=MAX_RENDERED_DESCRIPTION_CHARS):
@@ -1734,10 +1737,15 @@ def build_task_block(assignee_id, task, today_date):
         ],
     }
 
+    # The push preview is the only part many people read, so it says what the task is,
+    # not just its number. Top-level `text` is mrkdwn too, hence render_description().
+    preview = render_description(
+        truncate_description(task["description"], NOTIFICATION_DESCRIPTION_CHARS)
+    )
     if eff_priority == "BACKLOG":
-        summary = f'[BACKLOG] Task #{task["task_id"]} overdue — was due {task["due_date"]}'
+        summary = f'[BACKLOG] #{task["task_id"]} {preview} — overdue, was due {task["due_date"]}'
     else:
-        summary = f'[{eff_priority}] Task #{task["task_id"]} due {task["due_date"]}'
+        summary = f'[{eff_priority}] #{task["task_id"]} {preview} — due {task["due_date"]}'
 
     return [section, actions], summary
 

@@ -217,7 +217,9 @@ overdue tasks included. The Friday report is unaffected.
 
 Each task that's due for a reminder gets its own separate message in the
 assignee's channel, rather than one combined message listing everything at
-once. That makes each reminder easier to read and act on, and means a task
+once. The notification preview (phone push, desktop banner) shows
+the priority, task id, the first 80 characters of the description and the due
+date, for example `[HIGH] #42 Call vendor about renewal — due 2026-08-20`. That makes each reminder easier to read and act on, and means a task
 can be marked done without hunting for it inside a longer list. When someone
 has several tasks due in the same hour, the posts to their channel are spaced
 out to stay under Slack's per-channel rate limit, so they arrive a second or
