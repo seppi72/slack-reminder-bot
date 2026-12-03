@@ -27,8 +27,16 @@ class SchedulerConfigTests(unittest.TestCase):
     def jobs(self):
         return {job.id: job for job in main.build_scheduler().get_jobs()}
 
-    def test_both_jobs_are_registered(self):
-        self.assertEqual(set(self.jobs()), {"hourly_reminder", "weekly_report"})
+    def test_all_jobs_are_registered(self):
+        self.assertEqual(set(self.jobs()), {"hourly_reminder", "weekly_report", "daily_backup"})
+
+    def test_backup_runs_daily_at_3am_eastern_even_on_weekends(self):
+        job = self.jobs()["daily_backup"]
+        friday_noon = datetime(2026, 11, 27, 12, 0, tzinfo=EST_TZ)
+        fire = job.trigger.get_next_fire_time(None, friday_noon)
+        self.assertEqual(fire, datetime(2026, 11, 28, 3, 0, tzinfo=EST_TZ))  # Saturday
+        self.assertEqual(job.misfire_grace_time, 3600)
+        self.assertTrue(job.coalesce)
 
     def test_weekly_report_may_start_up_to_an_hour_late(self):
         job = self.jobs()["weekly_report"]

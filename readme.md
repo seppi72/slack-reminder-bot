@@ -346,7 +346,7 @@ there's nothing to tag.
 SQLite database at `tasks.db`, two tables:
 
 - **`tasks`** — `task_id`, `description`, `assignee_id`, `due_date`, `status`
-  (`open`/`done`), `priority`, `created_by`, `completed_at`, `remind_from`
+  (`open`/`pending`/`done`/`cancelled`), `priority`, `created_by`, `completed_at`, `remind_from`
   (the `remind:` date, nullable), `last_reminded_at` (nullable).
 - **`registrations`** — `assignee_id` (primary key), `channel_id`,
   `channel_name`, `email`, `registered_by`, `registered_at`.
@@ -358,6 +358,21 @@ manual `ALTER TABLE` needed.
 Descriptions are stored exactly as typed. When the bot posts one, `@here`,
 `@channel` and `@everyone` inside it show up as plain text, so a reminder never
 pings the whole channel.
+
+### Backups
+
+Every day at 3am ET the bot copies `tasks.db` to `backups/tasks-YYYY-MM-DD.db`
+next to `main.py`, and keeps the newest 14 copies. It uses SQLite's online backup,
+so the copy is consistent even if the bot is writing at that moment. Pruning only
+ever deletes files named like `tasks-YYYY-MM-DD.db`, so anything else you put in
+`backups/` is left alone.
+
+To restore: stop the bot (`pm2 stop taskbot`), copy the backup over `tasks.db`,
+then `pm2 start taskbot`. Anything created or changed after that backup is lost.
+
+These copies are on the same disk as the database. They protect against a bad
+edit or a broken migration, not against losing the server, so also turn on
+off-server backups (for example DigitalOcean's droplet backups).
 
 ## Tests
 

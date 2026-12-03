@@ -17,7 +17,7 @@ from slack_sdk.http_retry.builtin_handlers import RateLimitErrorRetryHandler
 from apscheduler.schedulers.background import BackgroundScheduler
 
 # Bumped once per release; see CHANGELOG.md for what each version changed.
-__version__ = "1.13.0"
+__version__ = "1.14.0"
 
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger("task-bot")
@@ -2691,6 +2691,50 @@ def send_weekly_reports():
     if failed:
         logger.warning("Weekly report failed for assignee(s): %s", ", ".join(failed))
 
+# daily backup ---------------------------------------------------------------------------
+#
+# tasks.db is the only copy of every task and registration. Once a day, copy it to
+# backups/tasks-YYYY-MM-DD.db next to main.py and keep the newest BACKUP_KEEP copies.
+# These sit on the same disk as the DB, so they cover a bad edit or a broken migration,
+# not losing the droplet — that needs off-server backups (e.g. DigitalOcean's).
+
+BACKUP_DIR = os.path.join(os.path.dirname(__file__), "backups")
+BACKUP_KEEP = 14
+BACKUP_HOUR = 3  # 3am ET: nobody is using the bot, and no reminders are sending
+BACKUP_FILE_RE = re.compile(r"^tasks-\d{4}-\d{2}-\d{2}\.db$")
+
+
+def backup_db():
+    """Copy the DB to today's backup file, then prune old ones. Uses SQLite's online
+    backup API, which gives a consistent copy even while the bot is writing — unlike
+    copying the file, which can catch a write half-done. Returns the backup's path."""
+    os.makedirs(BACKUP_DIR, exist_ok=True)
+    target = os.path.join(BACKUP_DIR, f"tasks-{now_est().strftime('%Y-%m-%d')}.db")
+    partial = target + ".partial"
+    source = sqlite3.connect(DB_PATH)
+    try:
+        dest = sqlite3.connect(partial)
+        try:
+            source.backup(dest)
+        finally:
+            dest.close()
+    finally:
+        source.close()
+    # write-then-rename: a crash mid-copy never leaves a truncated file under a real name
+    os.replace(partial, target)
+    prune_backups()
+    logger.info("Backed up the DB to %s (%d bytes)", target, os.path.getsize(target))
+    return target
+
+
+def prune_backups():
+    """Delete all but the newest BACKUP_KEEP backup files. Only touches files named like
+    a backup, so nothing else put in the folder is ever deleted."""
+    names = sorted(name for name in os.listdir(BACKUP_DIR) if BACKUP_FILE_RE.match(name))
+    for name in names[:-BACKUP_KEEP]:
+        os.remove(os.path.join(BACKUP_DIR, name))
+
+
 # entry point ---------------------------------------------------------------------------
 
 # How late (in seconds) a job may still start after its scheduled time. APScheduler
@@ -2721,6 +2765,17 @@ def build_scheduler():
         hour=WEEKLY_REPORT_HOUR,
         minute=0,
         id="weekly_report",
+        misfire_grace_time=WEEKLY_MISFIRE_GRACE_SECONDS,
+        coalesce=True,
+    )
+
+    # daily at 3am in EST/EDT
+    scheduler.add_job(
+        backup_db,
+        trigger="cron",
+        hour=BACKUP_HOUR,
+        minute=0,
+        id="daily_backup",
         misfire_grace_time=WEEKLY_MISFIRE_GRACE_SECONDS,
         coalesce=True,
     )

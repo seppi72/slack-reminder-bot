@@ -394,3 +394,35 @@ scrolling back.
 **Rollback**
 
 Check out the previous version and restart. Nothing is stored.
+
+## v1.14.0: Daily database backups
+
+**What changed**
+
+A new scheduled job, `daily_backup`, runs every day at 3am ET. It copies `tasks.db` to
+`backups/tasks-YYYY-MM-DD.db` next to `main.py` using SQLite's online backup API, then
+deletes all but the newest 14 copies. `backups/` is git-ignored.
+
+**Why**
+
+`tasks.db` was the only copy of every task and registration.
+
+**How to test before deploying to the droplet**
+
+`tests/test_backup.py`.
+
+**Deploy steps**
+
+1. Pull, then `pm2 restart taskbot`.
+2. To check it without waiting for 3am, in the bot's directory (the real `.env` is needed,
+   as for the v1.0.14 check above):
+   `<interpreter> -c "import main; print(main.backup_db())"`. It prints the new file's path.
+   That file is today's backup, so the 3am run just overwrites it.
+3. `ls -la backups/`, and keep an eye on disk space: 14 copies take 14 times the size of
+   `tasks.db`.
+4. Recommended: turn on DigitalOcean droplet backups too. These copies live on the same
+   disk, so they don't survive losing the droplet.
+
+**Rollback**
+
+Check out the previous version and restart. The `backups/` folder can stay or be deleted.

@@ -9,6 +9,19 @@ bot logs it at startup (`TaskBot vX.Y.Z starting`). Each version has a matching 
 Every version deploys the usual way (pull, then `pm2 restart taskbot`) unless its entry says
 otherwise. Versions with extra deploy steps also have an entry in `HANDOFF.md`.
 
+## 1.14.0
+
+- **M12: daily database backups.** `tasks.db` was the only copy of all state.
+  - A new job, `daily_backup`, runs at 3am ET every day, weekends included. It copies the
+    DB with SQLite's online backup API (consistent even mid-write) to
+    `backups/tasks-YYYY-MM-DD.db`, writing to a `.partial` file first and renaming it.
+  - It keeps the newest 14 (`BACKUP_KEEP`). Pruning only deletes files named
+    `tasks-YYYY-MM-DD.db`, so other files in `backups/` are never touched.
+  - `backups/` is git-ignored.
+  - The copies are on the same disk as the DB. Off-server backups (for example
+    DigitalOcean's) are still recommended; see `HANDOFF.md`.
+- Added `tests/test_backup.py` and a scheduler test for the new job.
+
 ## 1.13.0
 
 - **M1: `/tasks [@person]`.** Task ids only appeared in reminders and reports, so finding

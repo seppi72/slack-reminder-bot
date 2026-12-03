@@ -81,7 +81,9 @@ deployment is just a restart, never a manual migration — new columns must be a
 `_migrate_columns()`, not just the `CREATE TABLE` statement, or existing production DBs won't
 pick them up. One-time *data* fixes go in `_migrate_data()` instead, as numbered
 `if version < N` steps tracked in SQLite's `PRAGMA user_version`. Never edit a step that has
-shipped, because production has already run it.
+shipped, because production has already run it. `backup_db()` (daily at 3am ET) copies the DB with
+SQLite's backup API to `backups/tasks-YYYY-MM-DD.db` and `prune_backups()` keeps the newest
+`BACKUP_KEEP`, deleting only files matching `BACKUP_FILE_RE`.
 
 **Task descriptions** are stored as plain text and escaped only when rendered. Every input
 path (typed `/addtask`, typed `/edit`, both modals) runs `normalize_description()`, which
