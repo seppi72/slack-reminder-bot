@@ -114,7 +114,8 @@ one. Handlers call `resolve_username_or_reply()`, which turns not-found, ambiguo
 errors into a reply.
 
 **Task editing** (`/edit <task_id> field:value [field:value ...]`): editable fields are
-`description`, `due`, `priority`, `remind_from`; no permission check (anyone can edit any task,
+`description`, `due`, `priority`, `remind_from` (typed `/edit` also accepts `remind:`, `/addtask`'s
+name for it, through `EDIT_FIELD_ALIASES`); no permission check (anyone can edit any task,
 matching `/done`), and no new DB columns. Parsing is field-name-based — the argument string is
 split on the known `field:` tokens, so unlike `/addtask` (whose description must be quoted)
 there is no quoting mechanism, and a `description` value containing literal `due:`/`priority:`/

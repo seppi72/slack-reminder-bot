@@ -115,7 +115,7 @@ Editable fields:
 | `description` | New task text. |
 | `due` | New due date, `YYYY-MM-DD` (Eastern Time). |
 | `priority` | `HIGH`, `MEDIUM`, or `LOW`. |
-| `remind_from` | New deferred-reminder start date, `YYYY-MM-DD` — see [Deferred reminders](#deferred-reminders-remind). |
+| `remind_from` (or `remind`) | New deferred-reminder start date, `YYYY-MM-DD` — see [Deferred reminders](#deferred-reminders-remind). `remind:` is the same name `/addtask` uses. |
 
 Notes:
 

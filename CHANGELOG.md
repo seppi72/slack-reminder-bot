@@ -9,6 +9,14 @@ bot logs it at startup (`TaskBot vX.Y.Z starting`). Each version has a matching 
 Every version deploys the usual way (pull, then `pm2 restart taskbot`) unless its entry says
 otherwise. Versions with extra deploy steps also have an entry in `HANDOFF.md`.
 
+## 1.3.0
+
+- **M7: `/edit` accepts `remind:`.** `/addtask` calls the deferred-reminder date `remind:`,
+  but `/edit` only knew `remind_from:`. `/edit 42 remind:2026-08-15` now works the same as
+  `remind_from:` (`EDIT_FIELD_ALIASES`). The old spelling still works.
+- Added `TaskBotTestCase` to `tests/support.py`, a shared base for handler tests, and
+  `tests/test_edit_fields.py`.
+
 ## 1.2.0
 
 - **S2 (second half): admin-only channel commands.** Behavior change. `/register`,

@@ -16,7 +16,7 @@ from slack_sdk.http_retry.builtin_handlers import RateLimitErrorRetryHandler
 from apscheduler.schedulers.background import BackgroundScheduler
 
 # Bumped once per release; see CHANGELOG.md for what each version changed.
-__version__ = "1.2.0"
+__version__ = "1.3.0"
 
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger("task-bot")
@@ -329,8 +329,11 @@ EDIT_TASK_ID_RE = re.compile(
 # A field only starts at the beginning of the fields text or right after whitespace,
 # so `description:` isn't matched inside some longer word.
 EDIT_FIELD_RE = re.compile(
-    r'(?:^|(?<=\s))(description|due|priority|remind_from):', re.IGNORECASE
+    r'(?:^|(?<=\s))(description|due|priority|remind_from|remind):', re.IGNORECASE
 )
+# Alternative spellings accepted by the typed /edit -> the canonical field name.
+# `remind:` is what /addtask calls the same date, so people reach for it in /edit too.
+EDIT_FIELD_ALIASES = {"remind": "remind_from"}
 
 
 def parse_edit_command(text):
@@ -360,7 +363,8 @@ def parse_edit_command(text):
     fields = {}
     for index, match in enumerate(matches):
         value_end = matches[index + 1].start() if index + 1 < len(matches) else len(fields_text)
-        fields[match.group(1).lower()] = fields_text[match.end():value_end].strip()
+        name = match.group(1).lower()
+        fields[EDIT_FIELD_ALIASES.get(name, name)] = fields_text[match.end():value_end].strip()
 
     return int(head.group("task_id")), fields
 
@@ -1459,7 +1463,7 @@ def handle_edit(ack, respond, command, client):
 
         respond(
             "Usage: `/edit <task_id> field:value [field:value ...]` — editable fields: "
-            "description, due, priority, remind_from.\n"
+            "description, due, priority, remind_from (or remind).\n"
             "Example: `/edit 42 due:2026-08-20 priority:HIGH`\n"
             "Or just `/edit <task_id>` with nothing else to fill out a form instead.\n"
             f"Here's exactly what I received:\n```{text!r}```"
