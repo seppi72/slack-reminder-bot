@@ -16,7 +16,9 @@ pip install -r requirements.txt   # pinned: slack_bolt, slack_sdk, APScheduler 3
 python main.py                    # run the bot (Socket Mode — no public URL needed)
 ```
 
-Production is run under PM2: `pm2 start main.py --interpreter python3 --name taskbot`.
+Production runs under PM2 as `slack-reminder-bot`, with the repo's venv as its interpreter:
+`pm2 start main.py --interpreter .venv/bin/python3 --name slack-reminder-bot`. Install packages with
+that interpreter (`.venv/bin/python3 -m pip install -r requirements.txt`), not a bare `pip`.
 
 Tests (stdlib `unittest`, no extra dependencies; no linter or build step):
 
@@ -33,7 +35,7 @@ and a mocked Slack client, and assert on rows and posted payloads. Every fix sho
 regression test.
 
 Releases: bump `__version__` in `main.py`, add a `CHANGELOG.md` entry, and tag `vX.Y.Z`. Add a
-`HANDOFF.md` entry only when deploying takes more than pull + `pm2 restart taskbot`.
+`HANDOFF.md` entry only when deploying takes more than pull + `pm2 restart slack-reminder-bot`.
 
 Required `.env` (next to `main.py`; copy `.env.example` as a starting point). Every
 workspace-identifying value — tokens, channel/user IDs — lives here, never hardcoded in
@@ -43,7 +45,6 @@ SLACK_BOT_TOKEN=xoxb-...
 SLACK_APP_TOKEN=xapp-...
 TEAM_LEADER_IDS=U0123ABCD,U0456EFGH   # comma-separated
 OWNER_ID=U0789IJKL
-REMINDER_CHANNEL_ID=                  # optional, currently unused
 ```
 
 Required Slack bot scopes: `chat:write`, `users:read`, `users:read.email`, `commands`,
@@ -196,7 +197,10 @@ Done/Edit actions row, no bundling of an assignee's tasks into a single message;
 top-level `text`, the push preview, carries the first `NOTIFICATION_DESCRIPTION_CHARS` of the
 description), with
 `REMINDER_POST_DELAY_SECONDS` (~1.1s) slept between
-consecutive posts to the same channel to stay under Slack's ~1 msg/sec/channel limit — so
+consecutive posts to the same channel to stay under Slack's ~1 msg/sec/channel limit. Different
+channels are posted to in parallel (`_post_channel_reminders()` per channel, up to
+`REMINDER_POST_WORKERS` threads), each with its own DB connection because a sqlite3 connection
+can't cross threads; one channel's failure is logged and doesn't stop the others — so
 posting is deliberately not the place to add more per-task Slack API calls. `last_reminded_at`
 is stamped per task immediately after that task's own post succeeds, never batched for the
 whole assignee at the end; keep it that way, since a mid-loop failure would otherwise either
@@ -204,7 +208,9 @@ double-remind the tasks that already posted or block the ones after it.
 
 **Weekly report** (`send_weekly_reports`, scheduled Fridays 6pm ET): one message per registered
 person in their own channel, split into completed-this-week / backlog-overdue / still-to-do, plus
-a Pending section (only when something is pending) whose tasks are list items with buttons.
+a Pending section (only when something is pending) whose tasks are list items with buttons. A
+person with no tasks in the report's query (nothing done this week, nothing open or pending)
+is skipped entirely.
 
 **Task buttons**: `task_buttons()` gives Done / Pending-or-Resume / Edit for one active task.
 Reminders put them in an actions row `task_actions_<id>`, and a press replaces the whole

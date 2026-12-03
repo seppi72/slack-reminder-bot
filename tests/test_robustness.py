@@ -140,8 +140,10 @@ class HourlyJobSurvivesBadRowsTests(DBTestBase):
 
 
 class HourlyJobDbAccessTests(DBTestBase):
-    """E1: one registrations query and one connection per run, not one per assignee /
-    per stamped task — while each stamp still commits right after its own post."""
+    """E1: one registrations query per run and one connection per channel, not one per
+    assignee lookup / per stamped task — while each stamp still commits right after its
+    own post. (E4 posts channels in parallel, and a sqlite3 connection can't be shared
+    across threads, so it's one per channel rather than one per run.)"""
 
     def test_db_connections_do_not_grow_with_the_number_of_tasks(self):
         for i in range(10):
@@ -155,8 +157,8 @@ class HourlyJobDbAccessTests(DBTestBase):
 
         self.assertEqual(self.post.call_count, 20)
         per_assignee.assert_not_called()
-        # open tasks + registrations + the shared stamping connection
-        self.assertLessEqual(get_conn.call_count, 3)
+        # open tasks + registrations + one stamping connection per channel (2 here)
+        self.assertLessEqual(get_conn.call_count, 2 + 2)
 
     def test_each_stamp_is_committed_before_the_next_post(self):
         first = self.add_task("first", assignee=ALICE)

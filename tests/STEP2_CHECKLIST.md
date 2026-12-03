@@ -29,7 +29,7 @@ verbatim: a separate `~/taskbot-staging` directory, a **copy** of `tasks.db` (`s
 - [ ] `~/taskbot-staging/tasks.db` is a copy; the live `tasks.db` is untouched.
 - [ ] `sqlite3 tasks.db "SELECT assignee_id, channel_id FROM registrations;"` shows no real
       teammate's channel.
-- [ ] `pm2 list` on the droplet still shows only the original `taskbot` running.
+- [ ] `pm2 list` on the droplet still shows only the original `slack-reminder-bot` running.
 
 Step 2 changes no schema, so a staging DB from Step 1 can be reused as-is.
 
@@ -353,8 +353,8 @@ git revert <commit-sha>          # safest — keeps history
 
 ```bash
 git pull
-pm2 restart taskbot
-pm2 logs taskbot --lines 50
+pm2 restart slack-reminder-bot
+pm2 logs slack-reminder-bot --lines 50
 ```
 
 - [ ] After the restart, run one real `/edit` in production against a task of your own and

@@ -15,9 +15,10 @@ instead of one noisy shared channel.
 
 ## Setup
 
-1. Install dependencies: `python3 -m pip install -r requirements.txt`. Versions are
-   pinned to the ones the tests run against. Use the same interpreter PM2 runs the
-   bot with.
+1. Create a venv and install the dependencies into it:
+   `python3 -m venv .venv && .venv/bin/python3 -m pip install -r requirements.txt`.
+   Versions are pinned to the ones the tests run against. Production runs the bot with
+   this venv's `.venv/bin/python3`, so always install with that, not a bare `pip`.
 2. Create a `.env` file next to `main.py` (copy `.env.example` as a starting point)
    with:
    ```
@@ -49,8 +50,8 @@ instead of one noisy shared channel.
      under Socket Mode) → **Subscribe to bot events** → add `app_home_opened` → save.
    - Reinstall the app if Slack asks. No new scopes are needed.
 5. Run with `python main.py` (or under PM2 for production — `pm2 start main.py
-   --interpreter python3 --name taskbot`). It connects over Socket Mode, so no
-   public URL or inbound webhook is needed.
+   --interpreter .venv/bin/python3 --name slack-reminder-bot`). It connects over Socket
+   Mode, so no public URL or inbound webhook is needed.
 
 ### Required Slack bot scopes
 
@@ -284,7 +285,9 @@ date, for example `[HIGH] #42 Call vendor about renewal — due 2026-08-20`. Tha
 can be marked done without hunting for it inside a longer list. When someone
 has several tasks due in the same hour, the posts to their channel are spaced
 out to stay under Slack's per-channel rate limit, so they arrive a second or
-so apart instead of all at once.
+so apart instead of all at once. Different people's channels are posted to at the same
+time (up to four at once), so one person with many reminders doesn't delay
+everyone else's.
 
 Because each task is posted on its own, one task failing to send (a transient
 Slack error, say) no longer holds up the rest of that person's reminders —
@@ -348,6 +351,9 @@ own channel with three sections, plus a fourth when something is pending:
   task. Pressing one updates just that line of the report. This section only
   appears when something is pending.
 
+Someone with nothing in any section (nothing completed this week, nothing open
+or pending) gets no report that week, rather than a message of "none"s.
+
 No `@mentions` — it's posted straight into their own private channel, so
 there's nothing to tag.
 
@@ -377,8 +383,8 @@ so the copy is consistent even if the bot is writing at that moment. Pruning onl
 ever deletes files named like `tasks-YYYY-MM-DD.db`, so anything else you put in
 `backups/` is left alone.
 
-To restore: stop the bot (`pm2 stop taskbot`), copy the backup over `tasks.db`,
-then `pm2 start taskbot`. Anything created or changed after that backup is lost.
+To restore: stop the bot (`pm2 stop slack-reminder-bot`), copy the backup over `tasks.db`,
+then `pm2 start slack-reminder-bot`. Anything created or changed after that backup is lost.
 
 These copies are on the same disk as the database. They protect against a bad
 edit or a broken migration, not against losing the server, so also turn on
@@ -422,11 +428,3 @@ are in `HANDOFF.md`.
   the bot and users just see "command not found" against perfectly working
   deployed code. Nothing to do with scopes — see
   [Registering new slash commands](#registering-new-slash-commands).
-
-## Open items
-
-- Fill in real values for `TEAM_LEADER_IDS` and `OWNER_ID` in `.env`.
-- Decide whether the weekly report should skip people with nothing in any of
-  the three sections, instead of sending a mostly-empty report.
-- `REMINDER_CHANNEL_ID` is a leftover from before per-person channels existed;
-  currently unused, kept around in case an admin/log channel is wanted later.

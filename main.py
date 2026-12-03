@@ -8,6 +8,7 @@ import logging
 from dotenv import load_dotenv
 from datetime import datetime, timedelta
 from collections import defaultdict
+from concurrent.futures import ThreadPoolExecutor
 from zoneinfo import ZoneInfo
 
 from slack_bolt import App
@@ -17,7 +18,7 @@ from slack_sdk.http_retry.builtin_handlers import RateLimitErrorRetryHandler
 from apscheduler.schedulers.background import BackgroundScheduler
 
 # Bumped once per release; see CHANGELOG.md for what each version changed.
-__version__ = "1.15.0"
+__version__ = "1.16.0"
 
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger("task-bot")
@@ -33,9 +34,6 @@ load_dotenv()
 # main.py in .env (see .env.example).
 # ---------------------------------------------------------------------------
 
-REMINDER_CHANNEL_ID = os.environ.get("REMINDER_CHANNEL_ID", "")  # hardcoded channel ID —
-                                     # no longer used for reminders, kept around in case
-                                     # you want an admin/log channel later
 DB_PATH = os.path.join(os.path.dirname(__file__), "tasks.db")
 
 # fixed team leaders who get added to every per-person registration channel.
@@ -154,6 +152,9 @@ REMINDER_JITTER_BUFFER = timedelta(minutes=5)
 # to roughly 1 message/second/channel, so wait this long between consecutive posts
 # to the same channel.
 REMINDER_POST_DELAY_SECONDS = 1.1
+# How many channels the hourly job posts to at once (each channel's own posts stay
+# sequential and paced by REMINDER_POST_DELAY_SECONDS).
+REMINDER_POST_WORKERS = 4
 
 
 # Slack Block Kit limits: a section block's text is capped at 3000 characters and a
@@ -2406,6 +2407,56 @@ def is_due_for_reminder(task, now):
     return True
 
 
+def _post_channel_reminders(assignee_id, channel_id, assignee_tasks, now):
+    """Post one assignee's due reminders into their channel, paced, stamping each task
+    right after its own post. Runs in a worker thread (one channel per call), so it opens
+    its own DB connection: a sqlite3 connection can't be shared across threads. Returns
+    (posts that succeeded, [(task_id, assignee_id) that failed])."""
+    tasks_sorted = sorted(
+        assignee_tasks,
+        key=lambda t: (
+            PRIORITY_RANK.get(effective_priority(t, now.date()), UNKNOWN_PRIORITY_RANK),
+            t["due_date"],
+        ),
+    )
+    posted, failed = 0, []
+    conn = get_conn()
+    try:
+        # One message per task, so each reminder gets its own notification preview
+        # and can be acted on individually.
+        for index, task in enumerate(tasks_sorted):
+            try:
+                blocks, summary = build_task_block(assignee_id, task, now.date())
+                app.client.chat_postMessage(
+                    channel=channel_id,
+                    text=summary,
+                    blocks=blocks,
+                )
+            except Exception:
+                logger.exception(
+                    "Failed to post reminder for task #%s to channel %s for assignee %s",
+                    task["task_id"],
+                    channel_id,
+                    assignee_id,
+                )
+                failed.append((task["task_id"], assignee_id))
+                continue
+
+            # Stamp this task immediately rather than batching the whole person's
+            # list at the end: if a later post fails or the process dies mid-loop,
+            # the tasks that did go out stay marked and don't get double-reminded.
+            posted += 1
+            mark_reminded([task["task_id"]], now.isoformat(), conn=conn)
+
+            # Slack rate-limits per channel, so pace consecutive posts to the same
+            # channel.
+            if index < len(tasks_sorted) - 1:
+                time.sleep(REMINDER_POST_DELAY_SECONDS)
+    finally:
+        conn.close()
+    return posted, failed
+
+
 def send_hourly_reminders():
     now = now_est()
 
@@ -2443,64 +2494,41 @@ def send_hourly_reminders():
     for t in due_tasks:
         grouped[t["assignee_id"]].append(t)
 
-    posted, unregistered, failed = 0, [], []
-    channels_posted_to = set()
-
-    # One registrations query and one DB connection for the whole run, instead of a
-    # query per assignee and a connection per stamped task. Each stamp still commits
-    # immediately after its own post (see below).
+    # One registrations query for the whole run, instead of one per assignee.
     registrations = {reg["assignee_id"]: reg for reg in get_all_registrations()}
-    conn = get_conn()
-    try:
-        for assignee_id, assignee_tasks in grouped.items():
-            registration = registrations.get(assignee_id)
-            if registration is None:
-                unregistered.append(assignee_id)
-                continue
+    unregistered, jobs = [], []
+    for assignee_id, assignee_tasks in grouped.items():
+        registration = registrations.get(assignee_id)
+        if registration is None:
+            unregistered.append(assignee_id)
+        else:
+            jobs.append((assignee_id, registration["channel_id"], assignee_tasks))
 
-            channel_id = registration["channel_id"]
+    # Channels are posted to in parallel: the pacing sleep is per channel, so posting
+    # them one after another made a run take the SUM of every channel's posts. Each
+    # channel's own posts stay sequential and paced. A few workers is plenty, and keeps
+    # well clear of Slack's workspace-wide limits.
+    def post_job(job):
+        assignee_id, channel_id, assignee_tasks = job
+        try:
+            return _post_channel_reminders(assignee_id, channel_id, assignee_tasks, now)
+        except Exception:
+            # e.g. the DB connection itself failed: costs this channel its run, not
+            # every other channel's
+            logger.exception("Reminder run failed for channel %s (%s)", channel_id, assignee_id)
+            return 0, [(t["task_id"], assignee_id) for t in assignee_tasks]
 
-            tasks_sorted = sorted(
-                assignee_tasks,
-                key=lambda t: (
-                    PRIORITY_RANK.get(effective_priority(t, now.date()), UNKNOWN_PRIORITY_RANK),
-                    t["due_date"],
-                ),
-            )
-
-            # One message per task, so each reminder gets its own notification preview
-            # and can be acted on individually.
-            for index, task in enumerate(tasks_sorted):
-                try:
-                    blocks, summary = build_task_block(assignee_id, task, now.date())
-                    app.client.chat_postMessage(
-                        channel=channel_id,
-                        text=summary,
-                        blocks=blocks,
-                    )
-                except Exception:
-                    logger.exception(
-                        "Failed to post reminder for task #%s to channel %s for assignee %s",
-                        task["task_id"],
-                        channel_id,
-                        assignee_id,
-                    )
-                    failed.append((task["task_id"], assignee_id))
-                    continue
-
-                # Stamp this task immediately rather than batching the whole person's
-                # list at the end: if a later post fails or the process dies mid-loop,
-                # the tasks that did go out stay marked and don't get double-reminded.
-                posted += 1
-                channels_posted_to.add(channel_id)
-                mark_reminded([task["task_id"]], now.isoformat(), conn=conn)
-
-                # Slack rate-limits per channel, so pace consecutive posts to the same
-                # channel — but don't stall before moving on to a different channel.
-                if index < len(tasks_sorted) - 1:
-                    time.sleep(REMINDER_POST_DELAY_SECONDS)
-    finally:
-        conn.close()
+    posted, failed, channels_posted_to = 0, [], set()
+    if len(jobs) <= 1:
+        results = [post_job(job) for job in jobs]
+    else:
+        with ThreadPoolExecutor(max_workers=REMINDER_POST_WORKERS) as pool:
+            results = list(pool.map(post_job, jobs))
+    for (_, channel_id, _), (channel_posted, channel_failed) in zip(jobs, results):
+        posted += channel_posted
+        failed.extend(channel_failed)
+        if channel_posted:
+            channels_posted_to.add(channel_id)
 
     if unregistered:
         logger.warning(
@@ -2693,11 +2721,16 @@ def send_weekly_reports():
         logger.info("No registered members, skipping weekly report.")
         return
 
-    sent, failed = 0, []
+    sent, failed, skipped = 0, [], 0
 
     for reg in registrations:
         assignee_id = reg["assignee_id"]
         assignee_tasks = grouped.get(assignee_id, [])
+        if not assignee_tasks:
+            # Nothing completed this week and nothing open or pending: a report of four
+            # "none"s is just noise in their channel.
+            skipped += 1
+            continue
 
         try:
             messages = build_weekly_report_messages(assignee_tasks, window_start, now.date())
@@ -2716,7 +2749,9 @@ def send_weekly_reports():
             logger.exception("Failed to post weekly report to channel %s", reg["channel_id"])
             failed.append(assignee_id)
 
-    logger.info("Weekly report sent to %d channel(s).", sent)
+    logger.info(
+        "Weekly report sent to %d channel(s); skipped %d with nothing to report.", sent, skipped
+    )
     if failed:
         logger.warning("Weekly report failed for assignee(s): %s", ", ".join(failed))
 
