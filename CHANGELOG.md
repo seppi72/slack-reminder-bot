@@ -9,6 +9,23 @@ bot logs it at startup (`TaskBot vX.Y.Z starting`). Each version has a matching 
 Every version deploys the usual way (pull, then `pm2 restart taskbot`) unless its entry says
 otherwise. Versions with extra deploy steps also have an entry in `HANDOFF.md`.
 
+## 1.13.0
+
+- **M1: `/tasks [@person]`.** Task ids only appeared in reminders and reports, so finding
+  one meant scrolling back. `/tasks` privately lists your own open and pending tasks, and
+  `/tasks @person` lists theirs (`build_tasks_list()`).
+  - Open tasks come first, most urgent first (overdue, then HIGH/MEDIUM/LOW, then due
+    date), followed by pending ones. A deferred task says when its reminders start. An
+    unregistered person's list says so.
+  - Each task has its Done, Pending or Resume, and Edit buttons. Pressing one refreshes
+    the list in place through the response URL, because an ephemeral message can't be
+    edited with `chat.update`.
+  - At most 20 tasks are shown (`TASK_LIST_LIMIT`), with a note saying how many more
+    there are, to stay under Slack's 50-block limit.
+- **Needs a one-time Slack config step:** register `/tasks` as a slash command. See
+  `HANDOFF.md`.
+- Added `tests/test_tasks_list.py`.
+
 ## 1.12.0
 
 - **Pending: put a task on hold.** New task status `pending` and two new buttons.

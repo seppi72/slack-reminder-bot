@@ -17,7 +17,7 @@ from slack_sdk.http_retry.builtin_handlers import RateLimitErrorRetryHandler
 from apscheduler.schedulers.background import BackgroundScheduler
 
 # Bumped once per release; see CHANGELOG.md for what each version changed.
-__version__ = "1.12.0"
+__version__ = "1.13.0"
 
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger("task-bot")
@@ -649,6 +649,18 @@ def get_open_tasks():
     conn = get_conn()
     rows = conn.execute(
         "SELECT * FROM tasks WHERE status = 'open' ORDER BY assignee_id, due_date ASC"
+    ).fetchall()
+    conn.close()
+    return rows
+
+
+def get_active_tasks(assignee_id):
+    """One person's open and pending tasks."""
+    conn = get_conn()
+    rows = conn.execute(
+        "SELECT * FROM tasks WHERE assignee_id = ? AND status IN ('open', 'pending') "
+        "ORDER BY due_date ASC, task_id ASC",
+        (assignee_id,),
     ).fetchall()
     conn.close()
     return rows
@@ -1726,6 +1738,82 @@ def handle_done(ack, respond, command, client):
     notify_done(client, task, command["user_id"])
 
 
+# /tasks shows at most this many tasks: each is two blocks (line + buttons), and one
+# message holds at most 50 blocks.
+TASK_LIST_LIMIT = 20
+
+
+def _task_list_line(task, today_date):
+    eff = effective_priority(task, today_date)
+    when = f"overdue, was due {task['due_date']}" if eff == "BACKLOG" else f"due {task['due_date']}"
+    line = f'• [{eff}] #{task["task_id"]} {format_description(task["description"])} — {when}'
+    if task["remind_from"] and task_status(task) == "open":
+        if datetime.strptime(task["remind_from"], "%Y-%m-%d").date() > today_date:
+            line += f" — reminders start {task['remind_from']}"
+    return line
+
+
+def build_tasks_list(assignee_id, viewer_id):
+    """The /tasks reply for one person: (text, blocks). Open tasks first, most urgent
+    first, then pending ones, each with its buttons. Rows that can't be read are left
+    out, like everywhere else."""
+    today = now_est().date()
+    who = "Your" if assignee_id == viewer_id else f"<@{assignee_id}>'s"
+    open_items, pending_items = [], []
+    for task in get_active_tasks(assignee_id):
+        try:
+            line = _task_list_line(task, today)
+            rank = PRIORITY_RANK.get(effective_priority(task, today), UNKNOWN_PRIORITY_RANK)
+        except Exception:
+            logger.exception("Leaving task #%s out of /tasks: unreadable row", task["task_id"])
+            continue
+        target = pending_items if task_status(task) == "pending" else open_items
+        target.append(((rank, task["due_date"]), task, line))
+    open_items.sort(key=lambda item: item[0])
+
+    if not open_items and not pending_items:
+        text = f"{who} task list is empty: no open or pending tasks."
+        return text, [{"type": "section", "text": {"type": "mrkdwn", "text": text}}]
+
+    # the most urgent open tasks first; pending ones get whatever room is left
+    open_shown = open_items[:TASK_LIST_LIMIT]
+    pending_shown = pending_items[:TASK_LIST_LIMIT - len(open_shown)]
+    hidden = len(open_items) + len(pending_items) - len(open_shown) - len(pending_shown)
+    title = f"*{who} tasks* — {len(open_items)} open, {len(pending_items)} pending"
+    blocks = [{"type": "section", "text": {"type": "mrkdwn",
+                                           "text": title + unregistered_warning(assignee_id)}}]
+    for heading, items in (
+        ("🔔 *Open*", open_shown),
+        ("⏸ *Pending* — no reminders until resumed", pending_shown),
+    ):
+        if not items:
+            continue
+        blocks.append({"type": "section", "text": {"type": "mrkdwn", "text": heading}})
+        for _, task, line in items:
+            blocks.extend(build_task_list_item(task, line, kind="tasks"))
+    if hidden:
+        blocks.append({"type": "context", "elements": [{"type": "mrkdwn", "text": (
+            f"…and {hidden} more not shown. Finish or cancel some to see the rest."
+        )}]})
+    return f"{who} tasks: {len(open_items)} open, {len(pending_items)} pending", blocks
+
+
+@app.command("/tasks")
+def handle_tasks(ack, respond, command):
+    """Show one person's open and pending tasks, privately, with buttons on each.
+    Anyone can look at anyone's list, as anyone can /edit any task."""
+    ack()
+    text = command.get("text", "").strip()
+    if not text:
+        assignee_id = command["user_id"]
+    else:
+        assignee_id = resolve_assignee_value(text, respond)
+        if assignee_id is None:
+            return
+    list_text, blocks = build_tasks_list(assignee_id, command["user_id"])
+    respond(text=list_text, blocks=blocks)
+
+
 def can_cancel(task, user_id):
     """Cancelling removes a task from everyone's view, so it's limited like
     reassigning: the assignee, the creator or an admin."""
@@ -1965,15 +2053,19 @@ def task_action_context(body):
         "message_text": message.get("text"),
         "message_blocks": message.get("blocks"),
         "in_list": (action.get("block_id") or "").startswith(LIST_ACTIONS_PREFIX),
+        "in_tasks_list": (action.get("block_id") or "").startswith(TASKS_LIST_ACTIONS_PREFIX),
     }
 
 
-def update_task_message(client, ctx, reminder_text, reminder_blocks, list_blocks):
+def update_task_message(client, ctx, respond, task, reminder_text, reminder_blocks, list_blocks):
     """After a button changed a task, update the message it was pressed in, so a stale
-    button can't be pressed again: a reminder is replaced whole, a list item (report,
-    /tasks) just has its own blocks swapped. Best-effort."""
+    button can't be pressed again: a reminder is replaced whole, a report item just has
+    its own blocks swapped, and a /tasks list is re-rendered. Best-effort."""
     try:
-        if ctx["in_list"]:
+        if ctx["in_tasks_list"]:
+            text, blocks = build_tasks_list(task["assignee_id"], ctx["actor_id"])
+            respond(replace_original=True, text=text, blocks=blocks)
+        elif ctx["in_list"]:
             if ctx["message_ts"] and ctx["message_blocks"]:
                 client.chat_update(
                     channel=ctx["channel_id"], ts=ctx["message_ts"],
@@ -1997,7 +2089,7 @@ def _get_task_or_notify(client, ctx):
 
 
 @app.action("mark_done_btn")
-def handle_mark_done_action(ack, body, client):
+def handle_mark_done_action(ack, body, client, respond=None):
     ack()
     ctx = task_action_context(body)
     task = _get_task_or_notify(client, ctx)
@@ -2020,13 +2112,14 @@ def handle_mark_done_action(ack, body, client):
         f'{format_description(task["description"])} — marked done by <@{actor_id}>'
     )
     done_block = {"type": "section", "text": {"type": "mrkdwn", "text": line}}
-    update_task_message(client, ctx, f"Task #{task_id} marked done.", [done_block], [done_block])
+    update_task_message(client, ctx, respond, task, f"Task #{task_id} marked done.",
+                        [done_block], [done_block])
 
     notify_done(client, task, actor_id)
 
 
 @app.action("pending_task_btn")
-def handle_pending_action(ack, body, client):
+def handle_pending_action(ack, body, client, respond=None):
     """Put a task on hold: no reminders until someone presses Resume. Anyone can."""
     ack()
     ctx = task_action_context(body)
@@ -2049,14 +2142,14 @@ def handle_pending_action(ack, body, client):
         f'⏸ #{task_id} {format_description(paused["description"])} — '
         f"put on pending by <@{actor_id}>"
     )
-    update_task_message(client, ctx, f"Task #{task_id} is on pending.", blocks,
+    update_task_message(client, ctx, respond, paused, f"Task #{task_id} is on pending.", blocks,
                         build_task_list_item(paused, list_line))
     notify_done(client, task, actor_id,
                 what=f"was put on pending by <@{actor_id}> — no reminders until it's resumed")
 
 
 @app.action("resume_task_btn")
-def handle_resume_action(ack, body, client):
+def handle_resume_action(ack, body, client, respond=None):
     """Take a task off hold; it reminds again from the next hourly run."""
     ack()
     ctx = task_action_context(body)
@@ -2079,7 +2172,7 @@ def handle_resume_action(ack, body, client):
         f'▶️ #{task_id} {format_description(resumed["description"])} — '
         f"resumed by <@{actor_id}>"
     )
-    update_task_message(client, ctx, f"Task #{task_id} resumed.", blocks,
+    update_task_message(client, ctx, respond, resumed, f"Task #{task_id} resumed.", blocks,
                         build_task_list_item(resumed, list_line))
     notify_done(client, task, actor_id,
                 what=f"was resumed by <@{actor_id}> — reminders start again")
@@ -2183,12 +2276,18 @@ def task_buttons(task):
 LIST_ACTIONS_PREFIX = "item_actions_"
 
 
-def build_task_list_item(task, line):
+# /tasks items use their own prefix: that list is ephemeral, which chat.update can't
+# edit, so a press there re-renders the whole list through the response_url instead.
+TASKS_LIST_ACTIONS_PREFIX = "tasks_actions_"
+
+
+def build_task_list_item(task, line, kind="item"):
+    """kind "item" (report) or "tasks" (/tasks); see the two prefixes above."""
     task_id = task["task_id"]
     return [
-        {"type": "section", "block_id": f"item_{task_id}",
+        {"type": "section", "block_id": f"{kind}_{task_id}",
          "text": {"type": "mrkdwn", "text": line}},
-        {"type": "actions", "block_id": f"{LIST_ACTIONS_PREFIX}{task_id}",
+        {"type": "actions", "block_id": f"{kind}_actions_{task_id}",
          "elements": task_buttons(task)},
     ]
 

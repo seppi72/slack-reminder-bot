@@ -207,8 +207,10 @@ a Pending section (only when something is pending) whose tasks are list items wi
 **Task buttons**: `task_buttons()` gives Done / Pending-or-Resume / Edit for one active task.
 Reminders put them in an actions row `task_actions_<id>`, and a press replaces the whole
 message. Lists (the report's Pending section, `/tasks`) use `build_task_list_item()`: a section
-`item_<id>` plus actions `item_actions_<id>`. A press there swaps only that item
-(`replace_list_item()`), so the rest of the message survives. The handlers tell the two apart by
+`item_<id>` plus actions `item_actions_<id>`. A press in the report swaps only that item
+(`replace_list_item()`), so the rest of the message survives. `/tasks` (`build_tasks_list()`) is
+ephemeral, which `chat.update` can't edit, so its items use `tasks_<id>`/`tasks_actions_<id>` and
+a press re-renders the whole list through `respond(replace_original=True)`. The handlers tell the two apart by
 the pressed block's id (`task_action_context()`).
 "This week" means since the previous report (the scheduled slot one week before the latest
 one, `latest_report_slot(now) - 7 days`, i.e. last Friday 6pm), not since Monday — a Monday

@@ -50,7 +50,7 @@ instead of one noisy shared channel.
 
 `chat:write`, `users:read`, `users:read.email`, `commands`, `channels:manage`,
 `groups:write`. `/freechannel` additionally needs `channels:read` and
-`groups:read`. `/edit` and `/cancel` need no additional scopes — but each needs
+`groups:read`. `/edit`, `/cancel` and `/tasks` need no additional scopes — but each needs
 the one-time registration step below.
 
 ### Registering new slash commands
@@ -68,6 +68,7 @@ Commands added after the original five, each needing this step once:
 |---|---|---|
 | `/edit` | Step 2 | `/edit <task_id> field:value [field:value ...]` |
 | `/cancel` | v1.11.0 | `/cancel <task_id>` |
+| `/tasks` | v1.13.0 | `/tasks [@person]` |
 
 1. Go to [api.slack.com/apps](https://api.slack.com/apps) and open this app.
 2. **Slash Commands** → **Create New Command**.
@@ -117,6 +118,16 @@ Examples:
 Marks a task done and confirms in the channel it was run in. DMs the assignee
 and the task's creator (whichever of the two didn't run the command) so nobody
 has to check the reminder channel to find out.
+
+### `/tasks [@person]`
+
+Lists someone's open and pending tasks with their ids, visible only to you.
+Plain `/tasks` shows your own; `/tasks @person` shows theirs (anyone can look at
+anyone's, the same way anyone can `/edit` any task). Open tasks come first, most
+urgent first, then pending ones. Each task has its ✅ Done, ⏸ Pending or ▶️ Resume,
+and ✏️ Edit buttons, and pressing one refreshes the list. It shows at most 20
+tasks and says how many more there are. Needs registering in the Slack app config
+once (see [Registering new slash commands](#registering-new-slash-commands)).
 
 ### `/cancel <task_id>`
 
@@ -239,8 +250,8 @@ Easier on a phone than typing quoted text and dates:
   changes to show it's on pending, with ✅ Done, ▶️ Resume and ✏️ Edit buttons.
   **▶️ Resume** puts it back on its normal reminders from the next hourly run. A
   pending task can still be marked done, cancelled or edited at any time.
-- To finish a pending task without scrolling back to its reminder, use the buttons
-  in the **Pending** section of the weekly report.
+- To finish a pending task without scrolling back to its reminder, run `/tasks`, or
+  use the buttons in the **Pending** section of the weekly report.
 
 Form confirmations come back as a private message in the channel where you ran the
 command, or as a DM from the bot if it can't post there. These need **Interactivity &

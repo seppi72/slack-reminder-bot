@@ -201,7 +201,9 @@ class TaskBotTestCase(unittest.TestCase):
             body["channel"] = {"id": channel_id}
             body["message"] = {"ts": ts}
             body["container"] = {"type": "message", "channel_id": channel_id, "message_ts": ts}
-        self._call(func, ack=ack, body=body, client=self.client, action=body["actions"][0])
+        self.respond = mock.Mock()
+        self._call(func, ack=ack, body=body, client=self.client, action=body["actions"][0],
+                   respond=self.respond)
         return ack
 
     # --- what was sent -------------------------------------------------------------------

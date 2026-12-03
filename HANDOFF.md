@@ -363,3 +363,34 @@ week".
 Check out the previous version and restart. Older code ignores `cancelled` rows for
 reminders and reports, because it only selects `open` and `done`. The command can stay
 registered; Slack will show an error for it until the code is redeployed.
+
+## v1.13.0: /tasks
+
+**What changed**
+
+New slash command `/tasks [@person]`. It privately lists someone's open and pending tasks
+with their ids, each with Done, Pending or Resume, and Edit buttons. Pressing a button
+refreshes the list. Plain `/tasks` shows your own tasks.
+
+**Why**
+
+`/done`, `/edit` and `/cancel` need a task id, which only appeared in reminders and weekly
+reports. A pending task, or one with a future remind date, could only be found by
+scrolling back.
+
+**How to test before deploying to the droplet**
+
+`tests/test_tasks_list.py`.
+
+**Deploy steps**
+
+1. **Register the command first.** At [api.slack.com/apps](https://api.slack.com/apps), open
+   this app, then **Slash Commands** → **Create New Command**: `/tasks`, usage hint
+   `/tasks [@person]`. No new scopes. Reinstall the app if Slack asks.
+2. Pull, then `pm2 restart taskbot`.
+3. Run `/tasks`, press Pending on one task, and check the list refreshes with it under
+   Pending.
+
+**Rollback**
+
+Check out the previous version and restart. Nothing is stored.
